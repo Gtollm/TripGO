@@ -31,7 +31,7 @@ type PositionMetrics struct {
 	rowsRead      metric.Int64Histogram
 	requests      metric.Int64Counter
 	duration      metric.Float64Histogram
-	registration  metric.Registration
+	registration  *registrationCloser
 	queueLen      atomic.Pointer[func() int]
 	activeWorkers atomic.Pointer[func() int64]
 }
@@ -94,7 +94,7 @@ func NewPositionMetrics(meter metric.Meter) (*PositionMetrics, error) {
 		return nil, fmt.Errorf("register position worker gauges: %w", err)
 	}
 
-	m.registration = registration
+	m.registration = newRegistrationCloser(registration)
 	return m, nil
 }
 
@@ -121,6 +121,6 @@ func (m *PositionMetrics) RequestCompleted(ctx context.Context, result string, d
 	m.duration.Record(ctx, durationSeconds, attr)
 }
 
-func (m *PositionMetrics) Close() error {
-	return m.registration.Unregister()
+func (m *PositionMetrics) Close(ctx context.Context) error {
+	return m.registration.Close(ctx)
 }

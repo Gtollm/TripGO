@@ -92,7 +92,7 @@ func setup(t *testing.T, workers, queueSize, batchSize int) fixture {
 
 	metrics, err := telemetry.NewPositionMetrics(mp.Meter("test"))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, metrics.Close()) })
+	t.Cleanup(func() { require.NoError(t, metrics.Close(context.Background())) })
 
 	cfg := config.PositionWorkerConfig{
 		CheckInterval: time.Minute, StaleAfter: time.Minute,

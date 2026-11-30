@@ -122,9 +122,9 @@ func newDatabase(t *testing.T, uri string) database {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	metrics, err := telemetry.NewTripMetrics(noop.NewMeterProvider().Meter("test"), db.trips, logger)
+	metrics, err := telemetry.NewTripMetrics(t.Context(), noop.NewMeterProvider().Meter("test"), db.trips, logger)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, metrics.Close()) })
+	t.Cleanup(func() { require.NoError(t, metrics.Close(context.Background())) })
 
 	db.metrics = metrics
 	db.create = create.New(db.trips, db.keys, db.tx, metrics, logger, 24*time.Hour, time.Now)

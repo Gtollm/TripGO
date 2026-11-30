@@ -80,7 +80,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, err error) {
 	keys := idempotency.New(c.pool, cfg.DatabaseConfig.QueryTimeout)
 	tx := transaction.New(c.pool, cfg.DatabaseConfig.QueryTimeout)
 
-	c.tripMetrics, err = telemetry.NewTripMetrics(meter, trips, c.Logger)
+	c.tripMetrics, err = telemetry.NewTripMetrics(ctx, meter, trips, c.Logger)
 	if err != nil {
 		return nil, err
 	}
@@ -157,12 +157,12 @@ func (c *Container) Shutdown(ctx context.Context) error {
 		c.pushGateway.Close()
 	}
 
-	if c.positionMetrics != nil {
-		result = errors.Join(result, c.positionMetrics.Close())
+	if c.tripMetrics != nil {
+		result = errors.Join(result, c.tripMetrics.Close(ctx))
 	}
 
-	if c.tripMetrics != nil {
-		result = errors.Join(result, c.tripMetrics.Close())
+	if c.positionMetrics != nil {
+		result = errors.Join(result, c.positionMetrics.Close(ctx))
 	}
 
 	if c.pool != nil {
