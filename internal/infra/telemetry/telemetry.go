@@ -7,9 +7,11 @@ import (
 	"io"
 	"log/slog"
 	"runtime/debug"
+	"sync"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -53,6 +55,50 @@ func New(ctx context.Context, cfg config.TelemetryConfig, rawLevel string, outpu
 
 func (t *Telemetry) Shutdown(ctx context.Context) error {
 	return errors.Join(t.Metrics.Shutdown(ctx), t.Traces.Shutdown(ctx))
+}
+
+type registrationCloser struct {
+	reg  metric.Registration
+	once sync.Once
+	done chan struct{}
+	err  error
+}
+
+func newRegistrationCloser(reg metric.Registration) *registrationCloser {
+	return &registrationCloser{
+		reg:  reg,
+		done: make(chan struct{}),
+	}
+}
+
+func (c *registrationCloser) Close(ctx context.Context) error {
+	if c == nil || c.reg == nil {
+		return nil
+	}
+
+	select {
+	case <-c.done:
+		return c.err
+	default:
+	}
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("unregister metrics: %w", err)
+	}
+
+	c.once.Do(func() {
+		go func() {
+			c.err = c.reg.Unregister()
+			close(c.done)
+		}()
+	})
+
+	select {
+	case <-c.done:
+		return c.err
+	case <-ctx.Done():
+		return fmt.Errorf("unregister metrics: %w", ctx.Err())
+	}
 }
 
 func sampler(cfg config.TelemetryConfig) sdktrace.Sampler {
