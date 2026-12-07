@@ -149,6 +149,44 @@ func (mr *MocktxManagerMockRecorder) Do(ctx, fn any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Do", reflect.TypeOf((*MocktxManager)(nil).Do), ctx, fn)
 }
 
+// MocktripOrder is a mock of tripOrder interface.
+type MocktripOrder struct {
+	ctrl     *gomock.Controller
+	recorder *MocktripOrderMockRecorder
+	isgomock struct{}
+}
+
+// MocktripOrderMockRecorder is the mock recorder for MocktripOrder.
+type MocktripOrderMockRecorder struct {
+	mock *MocktripOrder
+}
+
+// NewMocktripOrder creates a new mock instance.
+func NewMocktripOrder(ctrl *gomock.Controller) *MocktripOrder {
+	mock := &MocktripOrder{ctrl: ctrl}
+	mock.recorder = &MocktripOrderMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MocktripOrder) EXPECT() *MocktripOrderMockRecorder {
+	return m.recorder
+}
+
+// Do mocks base method.
+func (m *MocktripOrder) Do(ctx context.Context, tripID uuid.UUID, fn func() error) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Do", ctx, tripID, fn)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Do indicates an expected call of Do.
+func (mr *MocktripOrderMockRecorder) Do(ctx, tripID, fn any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Do", reflect.TypeOf((*MocktripOrder)(nil).Do), ctx, tripID, fn)
+}
+
 // MockqueueCanceller is a mock of queueCanceller interface.
 type MockqueueCanceller struct {
 	ctrl     *gomock.Controller
@@ -183,6 +221,42 @@ func (m *MockqueueCanceller) Cancel(ctx context.Context, tripID uuid.UUID) {
 func (mr *MockqueueCancellerMockRecorder) Cancel(ctx, tripID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Cancel", reflect.TypeOf((*MockqueueCanceller)(nil).Cancel), ctx, tripID)
+}
+
+// MockpositionObserver is a mock of positionObserver interface.
+type MockpositionObserver struct {
+	ctrl     *gomock.Controller
+	recorder *MockpositionObserverMockRecorder
+	isgomock struct{}
+}
+
+// MockpositionObserverMockRecorder is the mock recorder for MockpositionObserver.
+type MockpositionObserverMockRecorder struct {
+	mock *MockpositionObserver
+}
+
+// NewMockpositionObserver creates a new mock instance.
+func NewMockpositionObserver(ctrl *gomock.Controller) *MockpositionObserver {
+	mock := &MockpositionObserver{ctrl: ctrl}
+	mock.recorder = &MockpositionObserverMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockpositionObserver) EXPECT() *MockpositionObserverMockRecorder {
+	return m.recorder
+}
+
+// PositionSaved mocks base method.
+func (m *MockpositionObserver) PositionSaved(pos model.Position) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "PositionSaved", pos)
+}
+
+// PositionSaved indicates an expected call of PositionSaved.
+func (mr *MockpositionObserverMockRecorder) PositionSaved(pos any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PositionSaved", reflect.TypeOf((*MockpositionObserver)(nil).PositionSaved), pos)
 }
 
 // Mockmetrics is a mock of metrics interface.

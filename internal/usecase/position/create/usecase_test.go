@@ -27,13 +27,14 @@ const (
 func TestCreatePosition(t *testing.T) {
 	t.Parallel()
 
-	for _, scenario := range []string{scenarioSuccess, scenarioInvalid, scenarioNotFound, scenarioCompleted, "insert error", "update error"} {
+	for _, scenario := range []string{scenarioSuccess, scenarioInvalid, "order error", scenarioNotFound, scenarioCompleted, "insert error", "update error"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 
 			ctrl := gomock.NewController(t)
 			trips, positions := NewMocktripRepository(ctrl), NewMockpositionRepository(ctrl)
-			tx, canceller, metrics := NewMocktxManager(ctrl), NewMockqueueCanceller(ctrl), NewMockmetrics(ctrl)
+			tx, order, canceller := NewMocktxManager(ctrl), NewMocktripOrder(ctrl), NewMockqueueCanceller(ctrl)
+			observer, metrics := NewMockpositionObserver(ctrl), NewMockmetrics(ctrl)
 
 			ctx := t.Context()
 			now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -52,9 +53,19 @@ func TestCreatePosition(t *testing.T) {
 			saved := model.Position{ID: 42, TripID: tripID, Coordinates: coords, RecordedAt: recordedAt}
 			failure := errors.New("database failed")
 			committed := false
+			inOrder := false
 
-			if scenario != scenarioInvalid {
+			if scenario == "order error" {
+				order.EXPECT().Do(ctx, tripID, gomock.Any()).Return(failure)
+			} else if scenario != scenarioInvalid {
+				order.EXPECT().Do(ctx, tripID, gomock.Any()).DoAndReturn(func(_ context.Context, _ uuid.UUID, fn func() error) error {
+					inOrder = true
+					defer func() { inOrder = false }()
+					return fn()
+				})
+
 				tx.EXPECT().Do(ctx, gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+					require.True(t, inOrder)
 					if err := fn(ctx); err != nil {
 						return err
 					}
@@ -86,11 +97,18 @@ func TestCreatePosition(t *testing.T) {
 			}
 
 			if scenario == scenarioSuccess {
-				canceller.EXPECT().Cancel(ctx, tripID).Do(func(context.Context, uuid.UUID) { require.True(t, committed) })
+				canceller.EXPECT().Cancel(ctx, tripID).Do(func(context.Context, uuid.UUID) {
+					require.True(t, committed)
+					require.False(t, inOrder)
+				})
+				observer.EXPECT().PositionSaved(saved).Do(func(model.Position) {
+					require.True(t, committed)
+					require.True(t, inOrder)
+				})
 				metrics.EXPECT().PositionSaved(ctx).Do(func(context.Context) { require.True(t, committed) })
 			}
 
-			uc := create.New(trips, positions, tx, canceller, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), func() time.Time { return now })
+			uc := create.New(trips, positions, tx, order, canceller, observer, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), func() time.Time { return now })
 			got, err := uc.Run(ctx, model.CreatePosition{TripID: tripID, Coordinates: coords, RecordedAt: recordedAt})
 
 			switch scenario {

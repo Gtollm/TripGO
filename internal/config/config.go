@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -16,9 +17,17 @@ type Config struct {
 
 	DatabaseConfig DatabaseConfig
 	HttpConfig     HttpConfig
+	GRPC           GRPCConfig
 	Telemetry      TelemetryConfig
 	Push           PushConfig
 	PositionWorker PositionWorkerConfig
+	Kafka          KafkaConfig
+}
+
+type GRPCConfig struct {
+	Addr              string
+	StreamBufferSize  int
+	StreamSendTimeout time.Duration
 }
 
 type DatabaseConfig struct {
@@ -47,11 +56,8 @@ type TelemetryConfig struct {
 }
 
 type PushConfig struct {
-	HTTPURL         string
-	RequestTimeout  time.Duration
-	KeepAlive       time.Duration
-	MaxIdleConns    int
-	IdleConnTimeout time.Duration
+	GRPCAddr       string
+	RequestTimeout time.Duration
 }
 
 type PositionWorkerConfig struct {
@@ -62,6 +68,17 @@ type PositionWorkerConfig struct {
 	ScanBatchSize int
 }
 
+type KafkaConfig struct {
+	Brokers          []string
+	EventsTopic      string
+	CommandsTopic    string
+	CommandsDLQTopic string
+	ConsumerGroup    string
+	OperationTimeout time.Duration
+	FetchMaxWait     time.Duration
+	RetryDelay       time.Duration
+}
+
 func Load() (*Config, error) {
 	cfg := &Config{}
 	if err := loadFromEnv(cfg); err != nil {
@@ -69,6 +86,11 @@ func Load() (*Config, error) {
 	}
 
 	var err error
+	cfg.GRPC, err = loadGRPC()
+	if err != nil {
+		return nil, err
+	}
+
 	cfg.Telemetry, err = loadTelemetry()
 	if err != nil {
 		return nil, err
@@ -80,6 +102,11 @@ func Load() (*Config, error) {
 	}
 
 	cfg.PositionWorker, err = loadPositionWorker()
+	if err != nil {
+		return nil, err
+	}
+
+	cfg.Kafka, err = loadKafka()
 	if err != nil {
 		return nil, err
 	}
@@ -291,31 +318,32 @@ func loadTelemetry() (TelemetryConfig, error) {
 	return cfg, nil
 }
 
+func loadGRPC() (GRPCConfig, error) {
+	var cfg GRPCConfig
+	var err error
+	if cfg.Addr, err = requiredEnv("GRPC_ADDR"); err != nil {
+		return cfg, err
+	}
+
+	if cfg.StreamBufferSize, err = positiveIntOrDefault("GRPC_STREAM_BUFFER_SIZE", 16); err != nil {
+		return cfg, err
+	}
+
+	if cfg.StreamSendTimeout, err = durationOrDefault("GRPC_STREAM_SEND_TIMEOUT", 2*time.Second); err != nil {
+		return cfg, err
+	}
+
+	return cfg, nil
+}
+
 func loadPush() (PushConfig, error) {
 	var cfg PushConfig
 	var err error
-	if cfg.HTTPURL, err = requiredEnv("PUSH_HTTP_URL"); err != nil {
+	if cfg.GRPCAddr, err = requiredEnv("PUSH_GRPC_ADDR"); err != nil {
 		return cfg, err
-	}
-
-	endpoint, err := url.Parse(cfg.HTTPURL)
-	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") {
-		return cfg, fmt.Errorf("PUSH_HTTP_URL must be an HTTP or HTTPS URL")
 	}
 
 	if cfg.RequestTimeout, err = durationOrDefault("PUSH_REQUEST_TIMEOUT", time.Second); err != nil {
-		return cfg, err
-	}
-
-	if cfg.KeepAlive, err = durationOrDefault("PUSH_KEEP_ALIVE", 30*time.Second); err != nil {
-		return cfg, err
-	}
-
-	if cfg.MaxIdleConns, err = positiveIntOrDefault("PUSH_MAX_IDLE_CONNS", 100); err != nil {
-		return cfg, err
-	}
-
-	if cfg.IdleConnTimeout, err = durationOrDefault("PUSH_IDLE_CONN_TIMEOUT", 90*time.Second); err != nil {
 		return cfg, err
 	}
 
@@ -342,6 +370,52 @@ func loadPositionWorker() (PositionWorkerConfig, error) {
 	}
 
 	if cfg.ScanBatchSize, err = positiveIntOrDefault("POSITION_SCAN_BATCH_SIZE", 100); err != nil {
+		return cfg, err
+	}
+
+	return cfg, nil
+}
+
+func loadKafka() (KafkaConfig, error) {
+	var cfg KafkaConfig
+	rawBrokers, err := requiredEnv("BROKER_BROKERS")
+	if err != nil {
+		return cfg, err
+	}
+
+	for part := range strings.SplitSeq(rawBrokers, ",") {
+		broker := strings.TrimSpace(part)
+		if broker == "" {
+			return cfg, fmt.Errorf("BROKER_BROKERS contains an empty address")
+		}
+		cfg.Brokers = append(cfg.Brokers, broker)
+	}
+
+	if cfg.EventsTopic, err = requiredEnv("TRIP_EVENTS_TOPIC"); err != nil {
+		return cfg, err
+	}
+
+	if cfg.CommandsTopic, err = requiredEnv("TRIP_COMMANDS_TOPIC"); err != nil {
+		return cfg, err
+	}
+
+	if cfg.CommandsDLQTopic, err = requiredEnv("TRIP_COMMANDS_DLQ_TOPIC"); err != nil {
+		return cfg, err
+	}
+
+	if cfg.ConsumerGroup, err = requiredEnv("CONSUMER_GROUP"); err != nil {
+		return cfg, err
+	}
+
+	if cfg.OperationTimeout, err = durationOrDefault("BROKER_OPERATION_TIMEOUT", 5*time.Second); err != nil {
+		return cfg, err
+	}
+
+	if cfg.FetchMaxWait, err = durationOrDefault("BROKER_FETCH_MAX_WAIT", 250*time.Millisecond); err != nil {
+		return cfg, err
+	}
+
+	if cfg.RetryDelay, err = durationOrDefault("BROKER_RETRY_DELAY", 200*time.Millisecond); err != nil {
 		return cfg, err
 	}
 

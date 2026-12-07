@@ -18,20 +18,23 @@ import (
 )
 
 const (
-	successScenario   = "success"
-	notFoundScenario  = "not found"
-	completedScenario = "completed"
+	successScenario      = "success"
+	publishErrorScenario = "publish error"
+	notFoundScenario     = "not found"
+	completedScenario    = "completed"
+	orderErrorScenario   = "order error"
 )
 
 func TestFinish(t *testing.T) {
 	t.Parallel()
 
-	for _, scenario := range []string{successScenario, notFoundScenario, completedScenario, "read error", "write error", "begin error", "commit error"} {
+	for _, scenario := range []string{successScenario, publishErrorScenario, notFoundScenario, completedScenario, orderErrorScenario, "read error", "write error", "begin error", "commit error"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 
 			ctrl := gomock.NewController(t)
-			repo, tx, metrics := NewMocktripRepository(ctrl), NewMocktxManager(ctrl), NewMockmetrics(ctrl)
+			repo, tx, order := NewMocktripRepository(ctrl), NewMocktxManager(ctrl), NewMocktripOrder(ctrl)
+			events, observer, metrics := NewMockeventPublisher(ctrl), NewMocktripFinishObserver(ctrl), NewMockmetrics(ctrl)
 			ctx := t.Context()
 			now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 			item := model.Trip{
@@ -46,10 +49,24 @@ func TestFinish(t *testing.T) {
 
 			failure := errors.New("database failed")
 			committed := false
-			if scenario == "begin error" {
-				tx.EXPECT().Do(ctx, gomock.Any()).Return(failure)
+			inOrder := false
+			if scenario == orderErrorScenario {
+				order.EXPECT().Do(ctx, item.ID, gomock.Any()).Return(failure)
 			} else {
+				order.EXPECT().Do(ctx, item.ID, gomock.Any()).DoAndReturn(func(_ context.Context, _ uuid.UUID, fn func() error) error {
+					inOrder = true
+					defer func() { inOrder = false }()
+					return fn()
+				})
+			}
+
+			switch scenario {
+			case orderErrorScenario:
+			case "begin error":
+				tx.EXPECT().Do(ctx, gomock.Any()).Return(failure)
+			default:
 				tx.EXPECT().Do(ctx, gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+					require.True(t, inOrder)
 					if err := fn(ctx); err != nil {
 						return err
 					}
@@ -91,14 +108,26 @@ func TestFinish(t *testing.T) {
 				}
 			}
 
-			if scenario == successScenario {
+			if scenario == successScenario || scenario == publishErrorScenario {
+				observer.EXPECT().TripFinished(item.ID).Do(func(uuid.UUID) {
+					require.True(t, committed)
+					require.True(t, inOrder)
+				})
+				var pubErr error
+				if scenario == publishErrorScenario {
+					pubErr = errors.New("broker unavailable")
+				}
+				events.EXPECT().PublishTripCompleted(ctx, gomock.Any()).DoAndReturn(func(context.Context, model.Trip) error {
+					require.False(t, inOrder)
+					return pubErr
+				})
 				metrics.EXPECT().Completed(ctx).Do(func(context.Context) { require.True(t, committed) })
 			}
 
-			u := finish.New(repo, tx, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), func() time.Time { return now })
+			u := finish.New(repo, tx, order, events, observer, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), func() time.Time { return now })
 			got, err := u.Run(ctx, model.FinishTrip{ID: item.ID})
 			switch scenario {
-			case successScenario:
+			case successScenario, publishErrorScenario:
 				require.NoError(t, err)
 				require.Equal(t, &now, got.Trip.FinishedAt)
 				require.Equal(t, item.ID, got.Trip.ID)
