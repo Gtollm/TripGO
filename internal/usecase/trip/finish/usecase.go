@@ -11,26 +11,41 @@ import (
 )
 
 type UseCase struct {
-	trips   tripRepository
-	tx      txManager
-	metrics metrics
-	logger  *slog.Logger
-	now     func() time.Time
+	trips    tripRepository
+	tx       txManager
+	order    tripOrder
+	events   eventPublisher
+	observer tripFinishObserver
+	metrics  metrics
+	logger   *slog.Logger
+	now      func() time.Time
 }
 
-func New(trips tripRepository, tx txManager, metrics metrics, logger *slog.Logger, now func() time.Time) *UseCase {
+func New(
+	trips tripRepository,
+	tx txManager,
+	order tripOrder,
+	events eventPublisher,
+	observer tripFinishObserver,
+	metrics metrics,
+	logger *slog.Logger,
+	now func() time.Time,
+) *UseCase {
 	return &UseCase{
-		trips:   trips,
-		tx:      tx,
-		metrics: metrics,
-		logger:  logger,
-		now:     now,
+		trips:    trips,
+		tx:       tx,
+		order:    order,
+		events:   events,
+		observer: observer,
+		metrics:  metrics,
+		logger:   logger,
+		now:      now,
 	}
 }
 
 func (u *UseCase) Run(ctx context.Context, input model.FinishTrip) (model.FinishTripResult, error) {
 	var finished model.Trip
-	err := u.tx.Do(ctx, func(ctx context.Context) error {
+	finish := func(ctx context.Context) error {
 		stored, err := u.trips.GetForUpdate(ctx, input.ID)
 		if err != nil {
 			return err
@@ -48,9 +63,25 @@ func (u *UseCase) Run(ctx context.Context, input model.FinishTrip) (model.Finish
 
 		finished = model.Trip(found)
 		return nil
+	}
+
+	err := u.order.Do(ctx, input.ID, func() error {
+		if err := u.tx.Do(ctx, finish); err != nil {
+			return err
+		}
+		if u.observer != nil {
+			u.observer.TripFinished(finished.ID)
+		}
+		return nil
 	})
 	if err != nil {
 		return model.FinishTripResult{}, fmt.Errorf("finish trip: %w", err)
+	}
+
+	if u.events != nil {
+		if err := u.events.PublishTripCompleted(ctx, finished); err != nil {
+			u.logger.ErrorContext(ctx, "publish trip completed event failed", "trip_id", finished.ID.String(), "error", err)
+		}
 	}
 
 	u.metrics.Completed(ctx)

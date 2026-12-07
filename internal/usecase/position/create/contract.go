@@ -24,8 +24,16 @@ type txManager interface {
 	Do(ctx context.Context, fn func(context.Context) error) error
 }
 
+type tripOrder interface {
+	Do(ctx context.Context, tripID uuid.UUID, fn func() error) error
+}
+
 type queueCanceller interface {
 	Cancel(ctx context.Context, tripID uuid.UUID)
+}
+
+type positionObserver interface {
+	PositionSaved(pos model.Position)
 }
 
 type metrics interface {

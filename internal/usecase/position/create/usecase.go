@@ -14,7 +14,9 @@ type UseCase struct {
 	trips     tripRepository
 	positions positionRepository
 	tx        txManager
+	order     tripOrder
 	canceller queueCanceller
+	observer  positionObserver
 	metrics   metrics
 	logger    *slog.Logger
 	now       func() time.Time
@@ -24,7 +26,9 @@ func New(
 	trips tripRepository,
 	positions positionRepository,
 	tx txManager,
+	order tripOrder,
 	canceller queueCanceller,
+	observer positionObserver,
 	metrics metrics,
 	logger *slog.Logger,
 	now func() time.Time,
@@ -33,7 +37,9 @@ func New(
 		trips:     trips,
 		positions: positions,
 		tx:        tx,
+		order:     order,
 		canceller: canceller,
+		observer:  observer,
 		metrics:   metrics,
 		logger:    logger,
 		now:       now,
@@ -48,7 +54,7 @@ func (u *UseCase) Run(ctx context.Context, input model.CreatePosition) (model.Cr
 	}
 
 	var saved model.Position
-	err = u.tx.Do(ctx, func(ctx context.Context) error {
+	save := func(ctx context.Context) error {
 		stored, err := u.trips.GetForUpdate(ctx, input.TripID)
 		if err != nil {
 			return err
@@ -65,6 +71,16 @@ func (u *UseCase) Run(ctx context.Context, input model.CreatePosition) (model.Cr
 		}
 
 		return u.trips.UpdateLastPositionAt(ctx, input.TripID, saved.RecordedAt, now)
+	}
+
+	err = u.order.Do(ctx, input.TripID, func() error {
+		if err := u.tx.Do(ctx, save); err != nil {
+			return err
+		}
+		if u.observer != nil {
+			u.observer.PositionSaved(saved)
+		}
+		return nil
 	})
 	if err != nil {
 		return model.CreatePositionResult{}, fmt.Errorf("create position: %w", err)

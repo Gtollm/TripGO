@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 
 	domain "github.com/Gtollm/TripGO/internal/domain/trip"
+	"github.com/Gtollm/TripGO/internal/infra/gate"
 	"github.com/Gtollm/TripGO/internal/infra/postgres/transaction"
 	"github.com/Gtollm/TripGO/internal/infra/telemetry"
 	"github.com/Gtollm/TripGO/internal/model"
@@ -127,9 +128,10 @@ func newDatabase(t *testing.T, uri string) database {
 	t.Cleanup(func() { require.NoError(t, metrics.Close(context.Background())) })
 
 	db.metrics = metrics
+	tripOrder := &gate.Gate[uuid.UUID]{}
 	db.create = create.New(db.trips, db.keys, db.tx, metrics, logger, 24*time.Hour, time.Now)
-	db.finish = finish.New(db.trips, db.tx, metrics, logger, time.Now)
-	db.createPos = createposition.New(db.trips, db.positions, db.tx, db.canceller, metrics, logger, time.Now)
+	db.finish = finish.New(db.trips, db.tx, tripOrder, nil, nil, metrics, logger, time.Now)
+	db.createPos = createposition.New(db.trips, db.positions, db.tx, tripOrder, db.canceller, nil, metrics, logger, time.Now)
 	db.listPos = listpositions.New(db.trips, db.positions)
 
 	return db
@@ -492,7 +494,9 @@ func testPositionLifecycleAndRollback(t *testing.T, db database) {
 		failingLastPositionTrips{Repository: db.trips, err: rollbackErr},
 		db.positions,
 		db.tx,
+		&gate.Gate[uuid.UUID]{},
 		db.canceller,
+		nil,
 		db.metrics,
 		slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		time.Now,

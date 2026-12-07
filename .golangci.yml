@@ -13,7 +13,7 @@ issues:
 linters:
   default: none
   enable:
-    - depguard        # правила зависимостей между слоями, см. лабораторную работу 2
+    - depguard
     - errcheck
     - forbidigo
     - gochecknoinits
@@ -33,8 +33,6 @@ linters:
     - whitespace
 
   settings:
-    # Слои: домен ничего не знает про инфраструктуру, usecase не знает про транспорт.
-    # Так правило перестаёт быть договорённостью и становится частью сборки.
     depguard:
       rules:
         domain:
@@ -45,16 +43,30 @@ linters:
               desc: домен не знает про транспорт
             - pkg: github.com/go-chi/chi
               desc: домен не знает про роутер
+            - pkg: google.golang.org/grpc
+              desc: домен не знает про транспорт
+            - pkg: google.golang.org/protobuf
+              desc: домен не знает про protobuf
             - pkg: github.com/jackc/pgx
               desc: домен не знает про бд
             - pkg: github.com/Masterminds/squirrel
               desc: домен не строит SQL
+            - pkg: github.com/twmb/franz-go
+              desc: домен не знает про брокер
             - pkg: go.opentelemetry.io/otel
               desc: домен не знает про телеметрию
             - pkg: github.com/Gtollm/TripGO/internal/generated
               desc: домен не знает про API
             - pkg: github.com/Gtollm/TripGO/internal/http
               desc: домен не знает про транспорт
+            - pkg: github.com/Gtollm/TripGO/internal/grpc
+              desc: домен не знает про транспорт
+            - pkg: github.com/Gtollm/TripGO/internal/consumer
+              desc: домен не знает про консьюмер
+            - pkg: github.com/Gtollm/TripGO/internal/gateway
+              desc: домен не знает про гейтвей
+            - pkg: github.com/Gtollm/TripGO/internal/worker
+              desc: домен не знает про воркер
             - pkg: github.com/Gtollm/TripGO/internal/infra
               desc: домен не знает про инфраструктуру
             - pkg: github.com/Gtollm/TripGO/internal/repository
@@ -69,15 +81,28 @@ linters:
               desc: usecase не знает про транспорт
             - pkg: github.com/go-chi/chi
               desc: usecase не знает про роутер
+            - pkg: google.golang.org/grpc
+              desc: usecase не знает про транспорт
+            - pkg: google.golang.org/protobuf
+              desc: usecase не знает про protobuf
             - pkg: github.com/jackc/pgx
               desc: usecase работает через интерфейсы, а не через драйвер бд
             - pkg: github.com/Masterminds/squirrel
               desc: usecase не строит SQL
-
+            - pkg: github.com/twmb/franz-go
+              desc: usecase не знает про брокер
             - pkg: github.com/Gtollm/TripGO/internal/generated
               desc: usecase не знает про API
             - pkg: github.com/Gtollm/TripGO/internal/http
               desc: usecase не знает про транспорт
+            - pkg: github.com/Gtollm/TripGO/internal/grpc
+              desc: usecase не знает про транспорт
+            - pkg: github.com/Gtollm/TripGO/internal/consumer
+              desc: usecase не знает про консьюмер
+            - pkg: github.com/Gtollm/TripGO/internal/gateway
+              desc: usecase получает зависимости через интерфейсы
+            - pkg: github.com/Gtollm/TripGO/internal/worker
+              desc: usecase получает зависимости через интерфейсы
             - pkg: github.com/Gtollm/TripGO/internal/infra
               desc: usecase получает зависимости через интерфейсы
             - pkg: github.com/Gtollm/TripGO/internal/repository
@@ -90,9 +115,61 @@ linters:
               desc: HTTP работает через usecase
             - pkg: github.com/Gtollm/TripGO/internal/infra
               desc: HTTP не знает про инфраструктуру
+        grpc:
+          files:
+            - "**/internal/grpc/**"
+          deny:
+            - pkg: net/http
+              desc: gRPC не знает про HTTP
+            - pkg: github.com/go-chi/chi
+              desc: gRPC не знает про HTTP
+            - pkg: github.com/jackc/pgx
+              desc: gRPC не знает про бд
+            - pkg: github.com/Masterminds/squirrel
+              desc: gRPC не строит SQL
+            - pkg: github.com/twmb/franz-go
+              desc: gRPC не знает про брокер
+            - pkg: github.com/Gtollm/TripGO/internal/http
+              desc: транспорты независимы
+            - pkg: github.com/Gtollm/TripGO/internal/consumer
+              desc: gRPC не знает про консьюмер
+            - pkg: github.com/Gtollm/TripGO/internal/gateway
+              desc: gRPC не ходит напрямую в гейтвей
+            - pkg: github.com/Gtollm/TripGO/internal/worker
+              desc: gRPC работает через интерфейсы
+            - pkg: github.com/Gtollm/TripGO/internal/repository
+              desc: gRPC работает через usecase
+            - pkg: github.com/Gtollm/TripGO/internal/infra
+              desc: gRPC не знает про инфраструктуру
+        consumer:
+          files:
+            - "**/internal/consumer/**"
+          deny:
+            - pkg: net/http
+              desc: консьюмер не знает про HTTP
+            - pkg: github.com/go-chi/chi
+              desc: консьюмер не знает про HTTP
+            - pkg: google.golang.org/grpc
+              desc: консьюмер не знает про gRPC
+            - pkg: github.com/jackc/pgx
+              desc: консьюмер работает через интерфейсы
+            - pkg: github.com/Masterminds/squirrel
+              desc: консьюмер не строит SQL
+            - pkg: github.com/twmb/franz-go
+              desc: клиент брокера изолирован в internal/infra/kafka
+            - pkg: github.com/Gtollm/TripGO/internal/http
+              desc: консьюмер не знает про HTTP
+            - pkg: github.com/Gtollm/TripGO/internal/grpc
+              desc: консьюмер не знает про gRPC
+            - pkg: github.com/Gtollm/TripGO/internal/gateway
+              desc: консьюмер не ходит напрямую в гейтвей
+            - pkg: github.com/Gtollm/TripGO/internal/worker
+              desc: консьюмер не знает про воркер
+            - pkg: github.com/Gtollm/TripGO/internal/repository
+              desc: интерфейсы объявляет потребитель
+            - pkg: github.com/Gtollm/TripGO/internal/infra
+              desc: консьюмер получает зависимости через интерфейсы
 
-    # Запрещает обращения через идентификатор с подчёркиванием, поэтому пакеты
-    # называем без snake_case: internal/adapter/http, а не internal/adapter/http_server.
     forbidigo:
       forbid:
         - pattern: ^[A-Za-z0-9]{1,}_.*\.
@@ -119,9 +196,9 @@ linters:
       - third_party$
       - builtin$
       - examples$
-      # сгенерированный по OpenAPI и protobuf код не линтуем
       - api/
       - gen/
+      - internal/generated/
 
 formatters:
   enable:
@@ -143,3 +220,4 @@ formatters:
       - third_party$
       - builtin$
       - examples$
+      - internal/generated/
