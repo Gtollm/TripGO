@@ -78,7 +78,8 @@ func TestHandlerValidDuplicateAndDLQ(t *testing.T) {
 		metrics.EXPECT().CommandConsumed(gomock.Any(), "ok")
 
 		h := tripcommands.New(createTrip, commands, tx, dlq, metrics, logger, func() time.Time { return now })
-		require.NoError(t, h.Handle(t.Context(), msg))
+		_, err := h.Handle(t.Context(), msg)
+		require.NoError(t, err)
 	})
 
 	t.Run("duplicate command skips trip creation", func(t *testing.T) {
@@ -99,7 +100,8 @@ func TestHandlerValidDuplicateAndDLQ(t *testing.T) {
 		metrics.EXPECT().CommandConsumed(gomock.Any(), "duplicate")
 
 		h := tripcommands.New(createTrip, commands, tx, dlq, metrics, logger, func() time.Time { return now })
-		require.NoError(t, h.Handle(t.Context(), msg))
+		_, err := h.Handle(t.Context(), msg)
+		require.NoError(t, err)
 	})
 
 	t.Run("broken json goes to dlq and does not block next message", func(t *testing.T) {
@@ -125,8 +127,11 @@ func TestHandlerValidDuplicateAndDLQ(t *testing.T) {
 		metrics.EXPECT().CommandConsumed(gomock.Any(), "ok")
 
 		h := tripcommands.New(createTrip, commands, tx, dlq, metrics, logger, func() time.Time { return now })
-		require.NoError(t, h.Handle(t.Context(), broken))
-		require.NoError(t, h.Handle(t.Context(), next))
+		reason, err := h.Handle(t.Context(), broken)
+		require.Error(t, err)
+		require.NoError(t, h.SendToDLQ(t.Context(), broken, reason, err))
+		_, err = h.Handle(t.Context(), next)
+		require.NoError(t, err)
 	})
 
 	t.Run("driver busy conflict goes to dlq", func(t *testing.T) {
@@ -149,7 +154,9 @@ func TestHandlerValidDuplicateAndDLQ(t *testing.T) {
 		metrics.EXPECT().CommandConsumed(gomock.Any(), "dlq")
 
 		h := tripcommands.New(createTrip, commands, tx, dlq, metrics, logger, func() time.Time { return now })
-		require.NoError(t, h.Handle(t.Context(), msg))
+		reason, err := h.Handle(t.Context(), msg)
+		require.ErrorIs(t, err, trip.ErrDriverBusy)
+		require.NoError(t, h.SendToDLQ(t.Context(), msg, reason, err))
 	})
 
 	t.Run("dlq publish failure returns error to avoid committing offset", func(t *testing.T) {
@@ -161,6 +168,7 @@ func TestHandlerValidDuplicateAndDLQ(t *testing.T) {
 		dlq.EXPECT().PublishDLQ(gomock.Any(), broken, "invalid_json", gomock.Any()).Return(errors.New("broker down"))
 
 		h := tripcommands.New(NewMockcreateTripUseCase(ctrl), NewMockcommandRepository(ctrl), NewMocktxManager(ctrl), dlq, NewMockmetrics(ctrl), logger, nil)
-		require.Error(t, h.Handle(t.Context(), broken))
+		reason, err := h.Handle(t.Context(), broken)
+		require.ErrorContains(t, h.SendToDLQ(t.Context(), broken, reason, err), "broker down")
 	})
 }

@@ -80,8 +80,9 @@ func TestCreateTripAndIDConversion(t *testing.T) {
 	_, err = convert.CreateTripFromProto(&tripv1.CreateTripRequest{
 		UserId:     uuid.NewString(),
 		DriverId:   uuid.NewString(),
-		StartPoint: &tripv1.Coordinates{Latitude: math.NaN(), Longitude: 30},
-		EndPoint:   &tripv1.Coordinates{Latitude: 59, Longitude: 30},
+		StartPoint: &tripv1.Coordinates{Latitude: new(math.NaN()), Longitude: new(30.0)},
+		EndPoint:   &tripv1.Coordinates{Latitude: new(59.0), Longitude: new(30.0)},
+		Price:      new(int64),
 	})
 	require.ErrorAs(t, err, &validationErr)
 
@@ -90,9 +91,9 @@ func TestCreateTripAndIDConversion(t *testing.T) {
 	req, err := convert.CreateTripFromProto(&tripv1.CreateTripRequest{
 		UserId:     userID.String(),
 		DriverId:   driverID.String(),
-		StartPoint: &tripv1.Coordinates{Latitude: 59.93, Longitude: 30.31},
-		EndPoint:   &tripv1.Coordinates{Latitude: 59.95, Longitude: 30.35},
-		Price:      1200,
+		StartPoint: &tripv1.Coordinates{Latitude: new(59.93), Longitude: new(30.31)},
+		EndPoint:   &tripv1.Coordinates{Latitude: new(59.95), Longitude: new(30.35)},
+		Price:      new(int64(1200)),
 	})
 	require.NoError(t, err)
 	require.Equal(t, userID, req.UserID)

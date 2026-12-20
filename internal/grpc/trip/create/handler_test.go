@@ -58,9 +58,9 @@ func TestHandler(t *testing.T) {
 	validReq := &tripv1.CreateTripRequest{
 		UserId:     userID.String(),
 		DriverId:   driverID.String(),
-		StartPoint: &tripv1.Coordinates{Latitude: 59.93, Longitude: 30.31},
-		EndPoint:   &tripv1.Coordinates{Latitude: 59.95, Longitude: 30.35},
-		Price:      1450,
+		StartPoint: &tripv1.Coordinates{Latitude: new(59.93), Longitude: new(30.31)},
+		EndPoint:   &tripv1.Coordinates{Latitude: new(59.95), Longitude: new(30.35)},
+		Price:      new(int64(1450)),
 	}
 
 	for _, tc := range []struct {

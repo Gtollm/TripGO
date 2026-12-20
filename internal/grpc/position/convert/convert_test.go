@@ -51,20 +51,20 @@ func TestPositionRoundTripAndEdgeCases(t *testing.T) {
 
 	_, err = convert.CreateFromProto(&tripv1.AddPositionRequest{
 		TripId:      uuid.NewString(),
-		Coordinates: &tripv1.Coordinates{Latitude: math.NaN(), Longitude: 30},
+		Coordinates: &tripv1.Coordinates{Latitude: new(math.NaN()), Longitude: new(30.0)},
 		RecordedAt:  timestamppb.New(now),
 	})
 	require.ErrorAs(t, err, &validationErr)
 
 	_, err = convert.CreateFromProto(&tripv1.AddPositionRequest{
 		TripId:      uuid.NewString(),
-		Coordinates: &tripv1.Coordinates{Latitude: 59, Longitude: 30},
+		Coordinates: &tripv1.Coordinates{Latitude: new(59.0), Longitude: new(30.0)},
 	})
 	require.ErrorAs(t, err, &validationErr)
 
 	addReq, err := convert.CreateFromProto(&tripv1.AddPositionRequest{
 		TripId:      pos.TripID.String(),
-		Coordinates: &tripv1.Coordinates{Latitude: 59.935, Longitude: 30.335},
+		Coordinates: &tripv1.Coordinates{Latitude: new(59.935), Longitude: new(30.335)},
 		RecordedAt:  timestamppb.New(now),
 	})
 	require.NoError(t, err)

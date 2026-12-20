@@ -20,7 +20,8 @@ import (
 )
 
 type MessageHandler interface {
-	Handle(ctx context.Context, msg model.BrokerMessage) error
+	Handle(ctx context.Context, msg model.BrokerMessage) (dlqReason string, err error)
+	SendToDLQ(ctx context.Context, msg model.BrokerMessage, reason string, cause error) error
 }
 
 type consumerClient interface {
@@ -317,11 +318,11 @@ func (c *Consumer) processRecord(ctx context.Context, rec *kgo.Record) bool {
 		Key: rec.Key, Value: rec.Value, Headers: headers,
 	}
 
-	return c.retryUntilDone(ctx, func() error { return c.handleRecord(ctx, rec, msg) }) &&
+	return c.handleRecord(ctx, rec, msg) &&
 		c.retryUntilDone(ctx, func() error { return c.commitRecord(ctx, rec) })
 }
 
-func (c *Consumer) handleRecord(ctx context.Context, rec *kgo.Record, msg model.BrokerMessage) error {
+func (c *Consumer) handleRecord(ctx context.Context, rec *kgo.Record, msg model.BrokerMessage) bool {
 	msgCtx, span := c.tracer.Start(
 		ctx,
 		"consume",
@@ -334,15 +335,16 @@ func (c *Consumer) handleRecord(ctx context.Context, rec *kgo.Record, msg model.
 	)
 	defer span.End()
 
-	err := c.handler.Handle(msgCtx, msg)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "handle message failed")
-		c.logger.ErrorContext(msgCtx, "handle kafka message failed",
-			"topic", rec.Topic, "partition", rec.Partition, "offset", rec.Offset, "error", err,
-		)
+	reason, err := c.handler.Handle(msgCtx, msg)
+	if err == nil {
+		return true
 	}
-	return err
+
+	span.RecordError(err)
+	span.SetStatus(codes.Error, "handle message failed")
+	return c.retryUntilDone(msgCtx, func() error {
+		return c.handler.SendToDLQ(msgCtx, msg, reason, err)
+	})
 }
 
 func (c *Consumer) commitRecord(ctx context.Context, rec *kgo.Record) error {

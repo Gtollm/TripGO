@@ -247,7 +247,7 @@ HTTP-реализация в `internal/gateway/push` удалена и заме�
 
 ## Наблюдаемость
 
-Трейсы и метрики идут по OTLP в collector. HTTP инструментирован через otelhttp, gRPC-сервер и клиент Push Service - через otelgrpc, PostgreSQL - через otelpgx на уровне пула, Kafka producer и consumer пробрасывают W3C TraceContext в заголовках сообщений. Спаны воркеров связаны со спаном тика сканера через span link. Логи slog пишутся в stdout в JSON и содержат trace_id и span_id внутри спана. Порядок HTTP middleware: Recover -> Tracing -> Logging -> Metrics -> router; gRPC interceptor'ов: Recover -> Logging -> Metrics (плюс otelgrpc stats handler).
+Трейсы и метрики идут по OTLP в collector. HTTP инструментирован через otelhttp, gRPC-сервер и клиент Push Service - через otelgrpc, PostgreSQL - через otelpgx на уровне пула, Kafka producer и consumer пробрасывают W3C TraceContext в заголовках сообщений. Спаны воркеров связаны со спаном тика сканера через span link. Логи slog пишутся в stdout в JSON и содержат trace_id и span_id внутри спана. Порядок HTTP middleware: Recover -> Tracing -> Logging -> Metrics -> router; gRPC interceptor'ов: Logging -> Metrics -> Recover (плюс otelgrpc stats handler).
 
 Адреса Jaeger, Grafana, Prometheus и Redpanda Console выводит `tripgoctl connect`.
 

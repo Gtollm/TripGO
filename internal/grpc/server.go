@@ -85,17 +85,17 @@ func NewServer(
 	}
 
 	unaryInterceptors := []grpc.UnaryServerInterceptor{
-		interceptor.UnaryRecover(logger),
 		interceptor.UnaryLogging(logger),
 	}
 	streamInterceptors := []grpc.StreamServerInterceptor{
-		interceptor.StreamRecover(logger),
 		interceptor.StreamLogging(logger),
 	}
 	if metrics != nil {
 		unaryInterceptors = append(unaryInterceptors, metrics.Unary())
 		streamInterceptors = append(streamInterceptors, metrics.Stream())
 	}
+	unaryInterceptors = append(unaryInterceptors, interceptor.UnaryRecover(logger))
+	streamInterceptors = append(streamInterceptors, interceptor.StreamRecover(logger))
 
 	srv := grpc.NewServer(
 		grpc.StatsHandler(otelgrpc.NewServerHandler(otelOpts...)),

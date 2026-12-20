@@ -52,7 +52,7 @@ func (u *UseCase) Run(ctx context.Context, input model.FinishTrip) (model.Finish
 		}
 
 		found := trip.Trip(stored)
-		change, err := found.Finish(u.now())
+		change, err := found.Finish(u.now().Truncate(time.Microsecond))
 		if err != nil {
 			return err
 		}

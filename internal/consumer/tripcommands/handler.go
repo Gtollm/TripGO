@@ -74,10 +74,16 @@ func New(
 	}
 }
 
-func (h *Handler) Handle(ctx context.Context, msg model.BrokerMessage) error {
+func (h *Handler) Handle(ctx context.Context, msg model.BrokerMessage) (string, error) {
 	commandID, input, reason, err := decodeCommand(msg.Value)
 	if err != nil {
-		return h.sendToDLQ(ctx, msg, reason, err)
+		return reason, err
+	}
+	if string(msg.Key) != input.DriverID.String() {
+		h.logger.WarnContext(ctx, "kafka command key differs from driver_id",
+			"command_id", commandID.String(), "driver_id", input.DriverID.String(),
+			"key", string(msg.Key), "topic", msg.Topic, "partition", msg.Partition, "offset", msg.Offset,
+		)
 	}
 
 	duplicate := false
@@ -94,14 +100,6 @@ func (h *Handler) Handle(ctx context.Context, msg model.BrokerMessage) error {
 
 		created, err := h.createTrip.Run(ctx, input)
 		if err != nil {
-			if errors.Is(err, trip.ErrDriverBusy) {
-				alreadyProcessed, checkErr := h.commands.Exists(ctx, commandID)
-				if checkErr == nil && alreadyProcessed {
-					duplicate = true
-					return nil
-				}
-			}
-
 			return err
 		}
 
@@ -116,25 +114,30 @@ func (h *Handler) Handle(ctx context.Context, msg model.BrokerMessage) error {
 
 		return nil
 	})
+	if errors.Is(err, trip.ErrDriverBusy) {
+		if exists, checkErr := h.commands.Exists(ctx, commandID); checkErr == nil && exists {
+			err = errDuplicateCommand
+		}
+	}
 	if errors.Is(err, errDuplicateCommand) {
 		duplicate = true
 		err = nil
 	}
 
 	if err != nil {
-		return h.sendToDLQ(ctx, msg, dlqReason(err), err)
+		return dlqReason(err), err
 	}
 
 	if duplicate {
 		h.metrics.CommandConsumed(ctx, resultDuplicate)
-		return nil
+		return "", nil
 	}
 
 	h.metrics.CommandConsumed(ctx, resultOK)
-	return nil
+	return "", nil
 }
 
-func (h *Handler) sendToDLQ(ctx context.Context, msg model.BrokerMessage, reason string, cause error) error {
+func (h *Handler) SendToDLQ(ctx context.Context, msg model.BrokerMessage, reason string, cause error) error {
 	if err := h.dlq.PublishDLQ(ctx, msg, reason, cause); err != nil {
 		h.logger.ErrorContext(ctx, "publish to dlq failed",
 			"topic", msg.Topic,

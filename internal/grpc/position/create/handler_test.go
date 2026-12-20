@@ -58,7 +58,7 @@ func TestHandler(t *testing.T) {
 	now := time.Date(2026, 9, 1, 12, 5, 0, 0, time.UTC)
 	validReq := &tripv1.AddPositionRequest{
 		TripId:      tripID.String(),
-		Coordinates: &tripv1.Coordinates{Latitude: 59.935, Longitude: 30.335},
+		Coordinates: &tripv1.Coordinates{Latitude: new(59.935), Longitude: new(30.335)},
 		RecordedAt:  timestamppb.New(now),
 	}
 
@@ -111,7 +111,7 @@ func TestInvalidRequest(t *testing.T) {
 		req  *tripv1.AddPositionRequest
 	}{
 		{"invalid uuid", &tripv1.AddPositionRequest{TripId: "not-a-uuid"}},
-		{"missing recorded_at", &tripv1.AddPositionRequest{TripId: uuid.NewString(), Coordinates: &tripv1.Coordinates{Latitude: 59, Longitude: 30}}},
+		{"missing recorded_at", &tripv1.AddPositionRequest{TripId: uuid.NewString(), Coordinates: &tripv1.Coordinates{Latitude: new(59.0), Longitude: new(30.0)}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

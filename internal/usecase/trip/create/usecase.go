@@ -38,7 +38,7 @@ func New(trips tripRepository, keys idempotencyRepository, tx txManager, metrics
 }
 
 func (u *UseCase) Run(ctx context.Context, input model.CreateTrip) (model.CreatedTrip, error) {
-	now := u.now()
+	now := u.now().Truncate(time.Microsecond)
 	entity, transition, err := trip.New(uuid.New(), input.UserID, input.DriverID, input.Start, input.End, input.Price, now)
 	if err != nil {
 		return model.CreatedTrip{}, fmt.Errorf("create trip: %w", err)
@@ -81,8 +81,10 @@ func (u *UseCase) Run(ctx context.Context, input model.CreateTrip) (model.Create
 		return model.CreatedTrip{}, fmt.Errorf("create trip: %w", err)
 	}
 
-	u.metrics.Created(ctx)
-	u.logger.InfoContext(ctx, "trip created", "trip_id", created.ID.String())
+	u.tx.AfterCommit(ctx, func() {
+		u.metrics.Created(ctx)
+		u.logger.InfoContext(ctx, "trip created", "trip_id", created.ID.String())
+	})
 	return model.CreatedTrip{Trip: created}, nil
 }
 

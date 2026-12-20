@@ -109,6 +109,10 @@ func CreateTripFromProto(req *tripv1.CreateTripRequest) (model.CreateTrip, error
 		return model.CreateTrip{}, err
 	}
 
+	if req.Price == nil {
+		return model.CreateTrip{}, &trip.ValidationError{Field: "price", Reason: reasonRequired}
+	}
+
 	return model.CreateTrip{
 		UserID:   userID,
 		DriverID: driverID,
@@ -132,11 +136,11 @@ func parseUUID(field, raw string) (uuid.UUID, error) {
 }
 
 func coordsToProto(c trip.Coordinates) *tripv1.Coordinates {
-	return &tripv1.Coordinates{Latitude: c.Latitude, Longitude: c.Longitude}
+	return &tripv1.Coordinates{Latitude: new(c.Latitude), Longitude: new(c.Longitude)}
 }
 
 func coordsFromProto(field string, pb *tripv1.Coordinates) (trip.Coordinates, error) {
-	if pb == nil {
+	if pb == nil || pb.Latitude == nil || pb.Longitude == nil {
 		return trip.Coordinates{}, &trip.ValidationError{Field: field, Reason: reasonRequired}
 	}
 

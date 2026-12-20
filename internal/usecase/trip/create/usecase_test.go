@@ -102,6 +102,7 @@ func TestCreate(t *testing.T) {
 				}, change)
 				return nil
 			})
+			f.tx.EXPECT().AfterCommit(ctx, gomock.Any()).Do(func(_ context.Context, fn func()) { fn() })
 			f.metrics.EXPECT().Created(ctx).Do(func(context.Context) { require.True(t, committed) })
 			got, err := f.u.Run(ctx, f.input)
 			require.NoError(t, err)

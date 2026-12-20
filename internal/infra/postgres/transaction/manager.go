@@ -20,6 +20,19 @@ func New(pool *pgxpool.Pool, queryTimeout time.Duration) *Manager {
 
 type txKey struct{}
 
+type txState struct {
+	pgx.Tx
+	afterCommit []func()
+}
+
+func (Manager) AfterCommit(ctx context.Context, fn func()) {
+	if state, ok := ctx.Value(txKey{}).(*txState); ok {
+		state.afterCommit = append(state.afterCommit, fn)
+		return
+	}
+	fn()
+}
+
 func (p Manager) Do(ctx context.Context, fn func(ctx context.Context) error) error {
 	if _, ok := ctx.Value(txKey{}).(pgx.Tx); ok {
 		return fn(ctx)
@@ -34,7 +47,8 @@ func (p Manager) Do(ctx context.Context, fn func(ctx context.Context) error) err
 		return fmt.Errorf("begin transaction: %w", err)
 	}
 
-	ctx = context.WithValue(ctx, txKey{}, tx)
+	state := &txState{Tx: tx}
+	ctx = context.WithValue(ctx, txKey{}, state)
 
 	defer func() {
 		rec := recover()
@@ -54,6 +68,9 @@ func (p Manager) Do(ctx context.Context, fn func(ctx context.Context) error) err
 	defer cancelCommit()
 	if err := tx.Commit(commitCtx); err != nil {
 		return fmt.Errorf("commit transaction: %w", err)
+	}
+	for _, fn := range state.afterCommit {
+		fn()
 	}
 
 	return nil

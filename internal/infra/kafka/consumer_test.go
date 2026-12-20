@@ -71,10 +71,17 @@ func (f *fakeConsumerClient) ResumeFetchPartitions(tp map[string][]int32) {
 	}
 }
 
-type funcHandler func(context.Context, model.BrokerMessage) error
+type funcHandler struct {
+	handle func(model.BrokerMessage) (string, error)
+	dlq    func() error
+}
 
-func (fn funcHandler) Handle(ctx context.Context, msg model.BrokerMessage) error {
-	return fn(ctx, msg)
+func (h funcHandler) Handle(_ context.Context, msg model.BrokerMessage) (string, error) {
+	return h.handle(msg)
+}
+
+func (h funcHandler) SendToDLQ(context.Context, model.BrokerMessage, string, error) error {
+	return h.dlq()
 }
 
 func fetchBatch(partition int32, records ...*kgo.Record) kgo.Fetches {
@@ -116,8 +123,15 @@ func TestConsumerDoesNotSkipOffsetOnHandleFailure(t *testing.T) {
 	retried, allowRecover := make(chan struct{}), make(chan struct{})
 	secondHandled := make(chan struct{}, 1)
 
-	startTestConsumer(t, client, []int32{0}, funcHandler(func(_ context.Context, msg model.BrokerMessage) error {
-		if msg.Offset == 0 {
+	startTestConsumer(t, client, []int32{0}, funcHandler{
+		handle: func(msg model.BrokerMessage) (string, error) {
+			if msg.Offset == 0 {
+				return "driver_busy", errors.New("driver busy")
+			}
+			secondHandled <- struct{}{}
+			return "", nil
+		},
+		dlq: func() error {
 			switch attempts.Add(1) {
 			case 1:
 				return errors.New("dlq unavailable")
@@ -126,10 +140,8 @@ func TestConsumerDoesNotSkipOffsetOnHandleFailure(t *testing.T) {
 				<-allowRecover
 			}
 			return nil
-		}
-		secondHandled <- struct{}{}
-		return nil
-	}))
+		},
+	})
 
 	client.fetches <- fetchBatch(
 		0,
@@ -153,13 +165,13 @@ func TestConsumerSlowPartitionDoesNotBlockOtherPartitions(t *testing.T) {
 	client := newFakeConsumerClient()
 	p0Started, releaseP0 := make(chan struct{}), make(chan struct{})
 
-	startTestConsumer(t, client, []int32{0, 1}, funcHandler(func(_ context.Context, msg model.BrokerMessage) error {
+	startTestConsumer(t, client, []int32{0, 1}, funcHandler{handle: func(msg model.BrokerMessage) (string, error) {
 		if msg.Partition == 0 {
 			close(p0Started)
 			<-releaseP0
 		}
-		return nil
-	}))
+		return "", nil
+	}})
 
 	client.fetches <- fetchBatch(0, &kgo.Record{Topic: testCommandsTopic, Partition: 0, Offset: 10})
 	<-p0Started

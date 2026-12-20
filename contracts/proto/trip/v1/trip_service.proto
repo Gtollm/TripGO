@@ -19,8 +19,8 @@ service TripService {
 }
 
 message Coordinates {
-  double latitude = 1;
-  double longitude = 2;
+  optional double latitude = 1;
+  optional double longitude = 2;
 }
 
 enum TripStatus {
@@ -54,7 +54,7 @@ message CreateTripRequest {
   string driver_id = 2;
   Coordinates start_point = 3;
   Coordinates end_point = 4;
-  int64 price = 5;
+  optional int64 price = 5;
 }
 
 message GetTripRequest {

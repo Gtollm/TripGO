@@ -18,7 +18,7 @@ func PositionToProto(item model.Position) *tripv1.Position {
 	return &tripv1.Position{
 		Id:          item.ID,
 		TripId:      item.TripID.String(),
-		Coordinates: &tripv1.Coordinates{Latitude: item.Coordinates.Latitude, Longitude: item.Coordinates.Longitude},
+		Coordinates: &tripv1.Coordinates{Latitude: new(item.Coordinates.Latitude), Longitude: new(item.Coordinates.Longitude)},
 		RecordedAt:  timeToProto(item.RecordedAt),
 	}
 }
@@ -91,7 +91,7 @@ func ParseTripID(raw string) (uuid.UUID, error) {
 }
 
 func coordsFromProto(field string, pb *tripv1.Coordinates) (trip.Coordinates, error) {
-	if pb == nil {
+	if pb == nil || pb.Latitude == nil || pb.Longitude == nil {
 		return trip.Coordinates{}, &trip.ValidationError{Field: field, Reason: reasonRequired}
 	}
 
