@@ -25,6 +25,7 @@ type idempotencyRepository interface {
 
 type txManager interface {
 	Do(ctx context.Context, fn func(context.Context) error) error
+	AfterCommit(ctx context.Context, fn func())
 }
 
 type metrics interface {

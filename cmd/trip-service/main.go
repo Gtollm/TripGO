@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -27,8 +24,7 @@ func run() error {
 		return err
 	}
 
-	appCtx := context.Background()
-	ctx, stop := signal.NotifyContext(appCtx, syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	app, err := container.New(ctx, cfg)
@@ -36,26 +32,5 @@ func run() error {
 		return err
 	}
 
-	app.PositionWorker.Start(appCtx)
-
-	errCh := make(chan error, 1)
-	go func() {
-		app.Logger.InfoContext(appCtx, "service started", "addr", cfg.HttpConfig.Addr)
-		errCh <- app.Server.ListenAndServe()
-	}()
-
-	select {
-	case err = <-errCh:
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		} else {
-			err = fmt.Errorf("serve http: %w", err)
-		}
-	case <-ctx.Done():
-		app.Logger.InfoContext(ctx, "shutdown signal received")
-	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-	defer cancel()
-	return errors.Join(err, app.Shutdown(shutdownCtx))
+	return app.Run(ctx)
 }

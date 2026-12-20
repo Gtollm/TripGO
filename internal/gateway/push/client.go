@@ -1,160 +1,125 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
-	"strings"
+	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/Gtollm/TripGO/internal/config"
-)
-
-const (
-	pushEndpointPath       = "/api/v1/push"
-	maxResponseBodySnippet = 4 << 10
+	pushv1 "github.com/Gtollm/TripGO/internal/generated/push/v1"
 )
 
 var (
-	ErrClientError = errors.New("push service client error")
-	ErrServerError = errors.New("push service server error")
+	ErrUnavailable       = errors.New("push service unavailable")
+	ErrDeadlineExceeded  = errors.New("push service deadline exceeded")
+	ErrResourceExhausted = errors.New("push service resource exhausted")
 )
 
 type StatusError struct {
-	StatusCode int
-	Body       string
+	Code    codes.Code
+	Message string
 }
 
 func (e *StatusError) Error() string {
-	if e.Body == "" {
-		return fmt.Sprintf("push service returned status %d", e.StatusCode)
+	if e.Message == "" {
+		return fmt.Sprintf("push service returned %s", e.Code)
 	}
 
-	return fmt.Sprintf("push service returned status %d: %s", e.StatusCode, e.Body)
+	return fmt.Sprintf("push service returned %s: %s", e.Code, e.Message)
 }
 
 func (e *StatusError) Unwrap() error {
-	if e.StatusCode >= http.StatusBadRequest && e.StatusCode < http.StatusInternalServerError {
-		return ErrClientError
+	switch e.Code {
+	case codes.Unavailable:
+		return ErrUnavailable
+	case codes.DeadlineExceeded:
+		return ErrDeadlineExceeded
+	case codes.ResourceExhausted:
+		return ErrResourceExhausted
+	default:
+		return nil
 	}
-
-	if e.StatusCode >= http.StatusInternalServerError && e.StatusCode <= 599 {
-		return ErrServerError
-	}
-
-	return nil
-}
-
-type pushRequest struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID uuid.UUID         `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data,omitempty"`
 }
 
 type Client struct {
-	endpoint   string
-	transport  *http.Transport
-	httpClient *http.Client
+	conn    *grpc.ClientConn
+	client  pushv1.PushServiceClient
+	timeout time.Duration
+	metrics metrics
 }
 
 func New(
 	cfg config.PushConfig,
+	metrics metrics,
 	tracerProvider trace.TracerProvider,
 	propagator propagation.TextMapPropagator,
-) *Client {
-	baseTransport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   cfg.RequestTimeout,
-			KeepAlive: cfg.KeepAlive,
-		}).DialContext,
-		TLSHandshakeTimeout:   cfg.RequestTimeout,
-		ResponseHeaderTimeout: cfg.RequestTimeout,
-		MaxIdleConns:          cfg.MaxIdleConns,
-		MaxIdleConnsPerHost:   cfg.MaxIdleConns,
-		IdleConnTimeout:       cfg.IdleConnTimeout,
-	}
-
-	opts := []otelhttp.Option{
-		otelhttp.WithMeterProvider(noop.NewMeterProvider()),
-		otelhttp.WithSpanNameFormatter(
-			func(_ string, r *http.Request) string {
-				return r.Method + " " + pushEndpointPath
-			},
-		),
+) (*Client, error) {
+	otelOpts := []otelgrpc.Option{
+		otelgrpc.WithMeterProvider(noop.NewMeterProvider()),
 	}
 	if tracerProvider != nil {
-		opts = append(opts, otelhttp.WithTracerProvider(tracerProvider))
+		otelOpts = append(otelOpts, otelgrpc.WithTracerProvider(tracerProvider))
 	}
 	if propagator != nil {
-		opts = append(opts, otelhttp.WithPropagators(propagator))
+		otelOpts = append(otelOpts, otelgrpc.WithPropagators(propagator))
+	}
+
+	conn, err := grpc.NewClient(
+		cfg.GRPCAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelOpts...)),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create push grpc client: %w", err)
 	}
 
 	return &Client{
-		endpoint:  strings.TrimRight(cfg.HTTPURL, "/") + pushEndpointPath,
-		transport: baseTransport,
-		httpClient: &http.Client{
-			Transport: otelhttp.NewTransport(baseTransport, opts...),
-			Timeout:   cfg.RequestTimeout,
-		},
-	}
+		conn:    conn,
+		client:  pushv1.NewPushServiceClient(conn),
+		timeout: cfg.RequestTimeout,
+		metrics: metrics,
+	}, nil
 }
 
 func (c *Client) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error {
-	payload, err := json.Marshal(
-		pushRequest{
-			RequestID:   uuid.NewString(),
-			RecipientID: driverID,
-			Kind:        "REQUEST_POSITION",
-			Data:        map[string]string{"trip_id": tripID.String()},
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("marshal push request: %w", err)
+	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	started := time.Now()
+	_, err := c.client.SendPush(callCtx, &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
+		Data:        map[string]string{"trip_id": tripID.String()},
+	})
+
+	if c.metrics != nil {
+		c.metrics.ClientCall(ctx, pushv1.PushService_SendPush_FullMethodName, status.Code(err).String(), time.Since(started).Seconds())
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return fmt.Errorf("build push request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("send push request: %w", err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodySnippet))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode == http.StatusAccepted {
+	if err == nil {
 		return nil
 	}
 
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySnippet))
-	bodyText := strings.TrimSpace(string(bodyBytes))
-	if readErr != nil && bodyText == "" {
-		bodyText = readErr.Error()
+	st, ok := status.FromError(err)
+	if ok {
+		return &StatusError{Code: st.Code(), Message: st.Message()}
 	}
 
-	return &StatusError{
-		StatusCode: resp.StatusCode,
-		Body:       bodyText,
-	}
+	return fmt.Errorf("send push request: %w", err)
 }
 
-func (c *Client) Close() {
-	c.transport.CloseIdleConnections()
+func (c *Client) Close() error {
+	return c.conn.Close()
 }

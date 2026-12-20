@@ -53,9 +53,13 @@ func NewTracer(provider trace.TracerProvider, meter metric.Meter) (*Tracer, erro
 		return nil, fmt.Errorf("db duration metric: %w", err)
 	}
 
-	return &Tracer{Tracer: otelpgx.NewTracer(otelpgx.WithTracerProvider(provider),
-		otelpgx.WithMeterProvider(noop.NewMeterProvider()), otelpgx.WithDisableAcquireTracer(),
-		otelpgx.WithDisableConnectionDetailsInAttributes(), otelpgx.WithDisableSQLStatementInAttributes()), duration: duration}, nil
+	return &Tracer{
+		Tracer: otelpgx.NewTracer(
+			otelpgx.WithTracerProvider(provider),
+			otelpgx.WithMeterProvider(noop.NewMeterProvider()), otelpgx.WithDisableAcquireTracer(),
+			otelpgx.WithDisableConnectionDetailsInAttributes(), otelpgx.WithDisableSQLStatementInAttributes(),
+		), duration: duration,
+	}, nil
 }
 
 func (t *Tracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
@@ -67,13 +71,18 @@ func (t *Tracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.T
 
 	ctx = t.Tracer.TraceQueryStart(ctx, conn, data)
 	span := trace.SpanFromContext(ctx)
-	span.SetAttributes(attribute.String("db.operation.name", info.operation), attribute.String("db.collection.name", info.collection))
+	span.SetAttributes(
+		attribute.String("db.operation.name", info.operation), attribute.String("db.collection.name", info.collection),
+	)
 	return context.WithValue(ctx, queryKey{}, info)
 }
 
 func (t *Tracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
 	if info, ok := ctx.Value(queryKey{}).(queryInfo); ok {
-		attrs := []attribute.KeyValue{attribute.String("db.operation.name", info.operation), attribute.String("db.collection.name", info.collection)}
+		attrs := []attribute.KeyValue{
+			attribute.String("db.operation.name", info.operation),
+			attribute.String("db.collection.name", info.collection),
+		}
 		if data.Err != nil {
 			kind := errorType(data.Err)
 			attrs = append(attrs, attribute.String("error.type", kind))
@@ -93,7 +102,7 @@ func collectionName(sql string) string {
 		case "FROM", "INTO", "UPDATE":
 			table := strings.ToLower(strings.Trim(words[i+1], `"`))
 			switch table {
-			case "trips", "trip_status_history", "idempotency_keys", "trip_positions":
+			case "trips", "trip_status_history", "idempotency_keys", "trip_positions", "processed_commands":
 				return table
 			}
 		}

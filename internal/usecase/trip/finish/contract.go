@@ -19,4 +19,18 @@ type txManager interface {
 	Do(ctx context.Context, fn func(context.Context) error) error
 }
 
-type metrics interface{ Completed(ctx context.Context) }
+type tripOrder interface {
+	Do(ctx context.Context, tripID uuid.UUID, fn func() error) error
+}
+
+type eventPublisher interface {
+	PublishTripCompleted(ctx context.Context, finished model.Trip) error
+}
+
+type tripFinishObserver interface {
+	TripFinished(tripID uuid.UUID)
+}
+
+type metrics interface {
+	Completed(ctx context.Context)
+}

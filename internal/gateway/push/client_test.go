@@ -1,11 +1,8 @@
 package push_test
 
 import (
-	"encoding/json"
-	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
+	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -15,75 +12,90 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.uber.org/goleak"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/Gtollm/TripGO/internal/config"
 	"github.com/Gtollm/TripGO/internal/gateway/push"
+	pushv1 "github.com/Gtollm/TripGO/internal/generated/push/v1"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
-func pushConfig(url string, timeout time.Duration) config.PushConfig {
-	return config.PushConfig{
-		HTTPURL:         url,
-		RequestTimeout:  timeout,
-		KeepAlive:       30 * time.Second,
-		MaxIdleConns:    10,
-		IdleConnTimeout: 30 * time.Second,
-	}
+type fakePushServer struct {
+	pushv1.UnimplementedPushServiceServer
+	handler func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
+}
+
+func (s *fakePushServer) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return s.handler(ctx, req)
+}
+
+func startPushServer(t *testing.T, fn func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)) string {
+	t.Helper()
+
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	srv := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(srv, &fakePushServer{handler: fn})
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.GracefulStop()
+		_ = lis.Close()
+	})
+
+	return lis.Addr().String()
 }
 
 func TestRequestPositionSuccess(t *testing.T) {
 	t.Parallel()
 
 	type captured struct {
-		method, path, trace string
-		err                 error
-		RequestID           string            `json:"request_id"`
-		RecipientID         uuid.UUID         `json:"recipient_id"`
-		Kind                string            `json:"kind"`
-		Data                map[string]string `json:"data"`
+		req         *pushv1.SendPushRequest
+		traceparent string
 	}
 
 	tripID, driverID := uuid.New(), uuid.New()
 	received := make(chan captured, 1)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := captured{
-			method: r.Method,
-			path:   r.URL.Path,
-			trace:  r.Header.Get("Traceparent"),
+	addr := startPushServer(t, func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		var tpHeader string
+		if vals := md.Get("traceparent"); len(vals) > 0 {
+			tpHeader = vals[0]
 		}
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			got.err = err
-		} else {
-			got.err = json.Unmarshal(body, &got)
-		}
-		received <- got
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer srv.Close()
+		received <- captured{req: req, traceparent: tpHeader}
+		return &pushv1.SendPushResponse{MessageId: "msg-1", AcceptedAt: timestamppb.Now()}, nil
+	})
+
+	ctrl := gomock.NewController(t)
+	metrics := NewMockmetrics(ctrl)
+	metrics.EXPECT().ClientCall(gomock.Any(), pushv1.PushService_SendPush_FullMethodName, codes.OK.String(), gomock.Any())
 
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(tracetest.NewInMemoryExporter()))
-	defer func() { require.NoError(t, tp.Shutdown(t.Context())) }()
+	t.Cleanup(func() { require.NoError(t, tp.Shutdown(context.Background())) })
 
-	client := push.New(pushConfig(srv.URL, time.Second), tp, propagation.TraceContext{})
-	defer client.Close()
+	client, err := push.New(config.PushConfig{GRPCAddr: addr, RequestTimeout: time.Second}, metrics, tp, propagation.TraceContext{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
 
 	ctx, span := tp.Tracer("test").Start(t.Context(), "root")
-	err := client.RequestPosition(ctx, tripID, driverID)
+	err = client.RequestPosition(ctx, tripID, driverID)
 	span.End()
 
 	require.NoError(t, err)
 	got := <-received
-	require.NoError(t, got.err)
-	require.Equal(t, http.MethodPost, got.method)
-	require.Equal(t, "/api/v1/push", got.path)
-	require.NotEmpty(t, got.trace)
-	require.NotEmpty(t, got.RequestID)
-	require.Equal(t, driverID, got.RecipientID)
-	require.Equal(t, "REQUEST_POSITION", got.Kind)
-	require.Equal(t, map[string]string{"trip_id": tripID.String()}, got.Data)
+	require.NotEmpty(t, got.traceparent)
+	require.NotEmpty(t, got.req.GetRequestId())
+	require.Equal(t, driverID.String(), got.req.GetRecipientId())
+	require.Equal(t, pushv1.PushKind_PUSH_KIND_REQUEST_POSITION, got.req.GetKind())
+	require.Equal(t, map[string]string{"trip_id": tripID.String()}, got.req.GetData())
 }
 
 func TestRequestPositionErrors(t *testing.T) {
@@ -91,22 +103,26 @@ func TestRequestPositionErrors(t *testing.T) {
 
 	for _, tc := range []struct {
 		name   string
-		status int
+		code   codes.Code
 		target error
 	}{
-		{"4xx", http.StatusBadRequest, push.ErrClientError},
-		{"5xx", http.StatusServiceUnavailable, push.ErrServerError},
+		{"unavailable", codes.Unavailable, push.ErrUnavailable},
+		{"resource exhausted", codes.ResourceExhausted, push.ErrResourceExhausted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(tc.status)
-			}))
-			defer srv.Close()
+			addr := startPushServer(t, func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+				return nil, status.Error(tc.code, "injected")
+			})
 
-			client := push.New(pushConfig(srv.URL, time.Second), nil, nil)
-			defer client.Close()
+			ctrl := gomock.NewController(t)
+			metrics := NewMockmetrics(ctrl)
+			metrics.EXPECT().ClientCall(gomock.Any(), pushv1.PushService_SendPush_FullMethodName, tc.code.String(), gomock.Any())
+
+			client, err := push.New(config.PushConfig{GRPCAddr: addr, RequestTimeout: time.Second}, metrics, nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, client.Close()) })
 
 			require.ErrorIs(t, client.RequestPosition(t.Context(), uuid.New(), uuid.New()), tc.target)
 		})
@@ -115,22 +131,19 @@ func TestRequestPositionErrors(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		t.Parallel()
 
-		release := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-			select {
-			case <-release:
-			case <-r.Context().Done():
-			}
-		}))
-		defer srv.Close()
-		defer close(release)
+		addr := startPushServer(t, func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		})
 
-		client := push.New(pushConfig(srv.URL, 25*time.Millisecond), nil, nil)
-		defer client.Close()
+		ctrl := gomock.NewController(t)
+		metrics := NewMockmetrics(ctrl)
+		metrics.EXPECT().ClientCall(gomock.Any(), pushv1.PushService_SendPush_FullMethodName, codes.DeadlineExceeded.String(), gomock.Any())
 
-		err := client.RequestPosition(t.Context(), uuid.New(), uuid.New())
-		require.Error(t, err)
-		require.False(t, errors.Is(err, push.ErrClientError))
-		require.False(t, errors.Is(err, push.ErrServerError))
+		client, err := push.New(config.PushConfig{GRPCAddr: addr, RequestTimeout: 30 * time.Millisecond}, metrics, nil, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, client.Close()) })
+
+		require.ErrorIs(t, client.RequestPosition(t.Context(), uuid.New(), uuid.New()), push.ErrDeadlineExceeded)
 	})
 }
