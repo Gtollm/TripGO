@@ -175,6 +175,51 @@ func TestPostgres(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) { test(t, newDatabase(t, uri)) })
 	}
+
+	t.Run("trip changes invalidate cache after commit", func(t *testing.T) {
+		t.Parallel()
+
+		db := newDatabase(t, uri)
+		ctx := t.Context()
+		var invalidated []uuid.UUID
+		db.trips.OnChange(func(ctx context.Context, id uuid.UUID) {
+			db.tx.AfterCommit(ctx, func() { invalidated = append(invalidated, id) })
+		})
+
+		created, err := db.create.Run(ctx, createInput())
+		require.NoError(t, err)
+		id := created.Trip.ID
+		require.Equal(t, []uuid.UUID{id}, invalidated)
+
+		_, err = db.createPos.Run(ctx, model.CreatePosition{
+			TripID: id, Coordinates: created.Trip.Start, RecordedAt: time.Now(),
+		})
+		require.NoError(t, err)
+		require.Equal(t, []uuid.UUID{id, id}, invalidated)
+
+		_, err = db.finish.Run(ctx, model.FinishTrip{ID: id})
+		require.NoError(t, err)
+		require.Equal(t, []uuid.UUID{id, id, id}, invalidated)
+	})
+
+	t.Run("rollback keeps trip cache intact", func(t *testing.T) {
+		t.Parallel()
+
+		db := newDatabase(t, uri)
+		created, err := db.create.Run(t.Context(), createInput())
+		require.NoError(t, err)
+		db.trips.OnChange(func(ctx context.Context, _ uuid.UUID) {
+			db.tx.AfterCommit(ctx, func() { t.Error("unexpected cache invalidation") })
+		})
+
+		rollbackErr := errors.New("forced rollback")
+		err = db.tx.Do(t.Context(), func(ctx context.Context) error {
+			now := time.Now()
+			require.NoError(t, db.trips.UpdateLastPositionAt(ctx, created.Trip.ID, now, now))
+			return rollbackErr
+		})
+		require.ErrorIs(t, err, rollbackErr)
+	})
 }
 
 func testLifecycle(t *testing.T, db database) {
