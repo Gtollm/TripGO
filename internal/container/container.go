@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,10 +35,12 @@ import (
 	createhttp "github.com/Gtollm/TripGO/internal/http/trip/create"
 	finishhttp "github.com/Gtollm/TripGO/internal/http/trip/finish"
 	gethttp "github.com/Gtollm/TripGO/internal/http/trip/get"
+	"github.com/Gtollm/TripGO/internal/infra/cache"
 	"github.com/Gtollm/TripGO/internal/infra/gate"
 	"github.com/Gtollm/TripGO/internal/infra/kafka"
 	"github.com/Gtollm/TripGO/internal/infra/postgres"
 	"github.com/Gtollm/TripGO/internal/infra/postgres/transaction"
+	"github.com/Gtollm/TripGO/internal/infra/retry"
 	"github.com/Gtollm/TripGO/internal/infra/telemetry"
 	"github.com/Gtollm/TripGO/internal/repository/command"
 	"github.com/Gtollm/TripGO/internal/repository/idempotency"
@@ -58,6 +61,7 @@ type Container struct {
 	logger          *slog.Logger
 	positionWorker  *positions.Pool
 	kafkaConsumer   *kafka.Consumer
+	tripCache       *cache.Cache
 	watchPositions  *watchpositionsgrpc.Handler
 	pool            *pgxpool.Pool
 	pushGateway     *push.Client
@@ -123,12 +127,19 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, err error) {
 		return nil, err
 	}
 
-	c.pushGateway, err = push.New(cfg.Push, rpcClientMetrics, c.telemetry.Traces, propagator)
+	policy, err := retry.New(cfg.Retry, meter, c.logger)
 	if err != nil {
 		return nil, err
 	}
 
-	c.kafkaProducer, err = kafka.NewProducer(cfg.Kafka, c.kafkaMetrics, c.telemetry.Traces, propagator, time.Now)
+	c.pushGateway, err = push.New(cfg.Push, policy, rpcClientMetrics, c.telemetry.Traces, propagator)
+	if err != nil {
+		return nil, err
+	}
+
+	c.kafkaProducer, err = kafka.NewProducer(
+		cfg.Kafka, policy, c.kafkaMetrics, c.telemetry.Traces, propagator, time.Now,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -144,16 +155,30 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, err error) {
 		positions.NewTicker,
 	)
 
-	getTrip := get.New(trips)
+	c.tripCache, err = cache.New(cfg.Cache, meter, trips.Get)
+	if err != nil {
+		return nil, err
+	}
+	trips.OnChange(
+		func(ctx context.Context, id uuid.UUID) {
+			tx.AfterCommit(ctx, func() { c.tripCache.Invalidate(id) })
+		},
+	)
+
+	getTrip := get.New(c.tripCache)
 	c.watchPositions = watchpositionsgrpc.New(getTrip, cfg.GRPC.StreamBufferSize, cfg.GRPC.StreamSendTimeout)
 
 	tripOrder := &gate.Gate[uuid.UUID]{}
 	createTrip := create.New(trips, keys, tx, c.tripMetrics, c.logger, cfg.IdempotencyKeyTTL, time.Now)
 	finishTrip := finish.New(trips, tx, tripOrder, c.kafkaProducer, c.watchPositions, c.tripMetrics, c.logger, time.Now)
-	createPos := createposition.New(trips, positionsRepo, tx, tripOrder, c.positionWorker, c.watchPositions, c.tripMetrics, c.logger, time.Now)
+	createPos := createposition.New(
+		trips, positionsRepo, tx, tripOrder, c.positionWorker, c.watchPositions, c.tripMetrics, c.logger, time.Now,
+	)
 	listPos := listpositions.New(trips, positionsRepo)
 
-	commandHandler := tripcommands.New(createTrip, commandsRepo, tx, c.kafkaProducer, c.kafkaMetrics, c.logger, time.Now)
+	commandHandler := tripcommands.New(
+		createTrip, commandsRepo, tx, c.kafkaProducer, c.kafkaMetrics, c.logger, time.Now,
+	)
 	c.kafkaConsumer, err = kafka.NewConsumer(cfg.Kafka, commandHandler, c.telemetry.Traces, propagator, c.logger)
 	if err != nil {
 		return nil, err
@@ -192,9 +217,11 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, err error) {
 		return nil, err
 	}
 
-	handler := middleware.Recover(c.logger)(middleware.Tracing(c.telemetry.Traces, propagator, router)(
-		middleware.Logging(c.logger)(metrics.Wrap(router)),
-	))
+	handler := middleware.Recover(c.logger)(
+		middleware.Tracing(c.telemetry.Traces, propagator, router)(
+			middleware.Logging(c.logger)(metrics.Wrap(router)),
+		),
+	)
 
 	c.httpServer = &http.Server{
 		Addr:              cfg.HttpConfig.Addr,
@@ -221,6 +248,16 @@ func (c *Container) Run(ctx context.Context) error {
 
 	c.positionWorker.Start(appCtx)
 	c.kafkaConsumer.Start(appCtx)
+	cacheCtx, stopCache := context.WithCancel(appCtx)
+
+	var cleaner sync.WaitGroup
+	cleaner.Go(
+		func() {
+			c.logger.InfoContext(cacheCtx, "trip cache cleanup started")
+			c.tripCache.Run(cacheCtx)
+			c.logger.InfoContext(cacheCtx, "trip cache cleanup stopped")
+		},
+	)
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -247,6 +284,8 @@ func (c *Container) Run(ctx context.Context) error {
 		c.logger.InfoContext(ctx, "shutdown signal received")
 	}
 
+	stopCache()
+	cleaner.Wait()
 	shutdownCtx, cancel := context.WithTimeout(appCtx, c.cfg.ShutdownTimeout)
 	defer cancel()
 	return errors.Join(err, c.Shutdown(shutdownCtx))

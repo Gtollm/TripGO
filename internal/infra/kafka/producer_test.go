@@ -6,11 +6,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -21,6 +24,7 @@ import (
 
 	"github.com/Gtollm/TripGO/internal/config"
 	"github.com/Gtollm/TripGO/internal/infra/kafka"
+	"github.com/Gtollm/TripGO/internal/infra/retry"
 	"github.com/Gtollm/TripGO/internal/infra/telemetry"
 	"github.com/Gtollm/TripGO/internal/model"
 )
@@ -46,7 +50,9 @@ func newTestProducer(t *testing.T, now time.Time, produceFn func(context.Context
 		CommandsDLQTopic: "trip.commands.v1.dlq",
 		OperationTimeout: time.Second,
 	}
-	return kafka.NewProducerWithFunc(nil, produceFn, cfg, metrics, tp, propagation.TraceContext{}, func() time.Time { return now }), reader, tp
+	policy, err := retry.New(config.RetryConfig{MaxAttempts: 3, Initial: time.Millisecond, Max: time.Second, Multiplier: 2}, mp.Meter("test"), slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	return kafka.NewProducerWithFunc(nil, produceFn, cfg, policy, metrics, tp, propagation.TraceContext{}, func() time.Time { return now }), reader, tp
 }
 
 func publishedCount(t *testing.T, reader *sdkmetric.ManualReader, result string) int64 {
@@ -161,7 +167,48 @@ func TestProducerPublishErrorMetric(t *testing.T) {
 	require.EqualValues(t, 1, publishedCount(t, reader, "error"))
 }
 
-func TestProducerTimesOutWhenBrokerUnavailable(t *testing.T) {
+func TestProducerRetries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("temporary error retries the same event", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			var sent []*kgo.Record
+			producer, reader, _ := newTestProducer(t, time.Now(), func(_ context.Context, rec *kgo.Record) error {
+				sent = append(sent, rec)
+				if len(sent) == 1 {
+					return kerr.RequestTimedOut
+				}
+				if len(sent) == 2 {
+					return io.ErrUnexpectedEOF
+				}
+				return nil
+			})
+
+			require.NoError(t, producer.PublishTripCompleted(t.Context(), model.Trip{ID: uuid.New()}))
+			require.Len(t, sent, 3)
+			require.Equal(t, sent[0].Value, sent[1].Value)
+			require.Equal(t, sent[0].Value, sent[2].Value)
+			require.EqualValues(t, 1, publishedCount(t, reader, "ok"))
+		})
+	})
+
+	t.Run("permanent DLQ error stops retries", func(t *testing.T) {
+		t.Parallel()
+
+		calls := 0
+		producer, _, _ := newTestProducer(t, time.Now(), func(context.Context, *kgo.Record) error {
+			calls++
+			return kerr.MessageTooLarge
+		})
+
+		require.ErrorIs(t, producer.PublishDLQ(t.Context(), model.BrokerMessage{}, "invalid_json", nil), kerr.MessageTooLarge)
+		require.Equal(t, 1, calls)
+	})
+}
+
+func TestProducerReturnsWithinBudgetWhenBrokerUnavailable(t *testing.T) {
 	t.Parallel()
 
 	reader := sdkmetric.NewManualReader()
@@ -182,7 +229,7 @@ func TestProducerTimesOutWhenBrokerUnavailable(t *testing.T) {
 		OperationTimeout: 150 * time.Millisecond,
 	}
 
-	producer, err := kafka.NewProducer(cfg, metrics, tp, propagation.TraceContext{}, time.Now)
+	producer, err := kafka.NewProducer(cfg, retry.Policy{}, metrics, tp, propagation.TraceContext{}, time.Now)
 	require.NoError(t, err)
 	t.Cleanup(producer.Close)
 
@@ -190,7 +237,7 @@ func TestProducerTimesOutWhenBrokerUnavailable(t *testing.T) {
 	err = producer.PublishTripCompleted(t.Context(), model.Trip{ID: uuid.New()})
 	elapsed := time.Since(started)
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, context.DeadlineExceeded), "%v", err)
 	require.Less(t, elapsed, time.Second)
 	require.EqualValues(t, 1, publishedCount(t, reader, "error"))
 }

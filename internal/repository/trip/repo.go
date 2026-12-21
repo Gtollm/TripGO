@@ -27,6 +27,7 @@ var statement = sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 type Repository struct {
 	pool         *pgxpool.Pool
 	queryTimeout time.Duration
+	onChange     func(context.Context, uuid.UUID)
 }
 
 func New(pool *pgxpool.Pool, queryTimeout time.Duration) *Repository {
@@ -34,6 +35,10 @@ func New(pool *pgxpool.Pool, queryTimeout time.Duration) *Repository {
 		pool:         pool,
 		queryTimeout: queryTimeout,
 	}
+}
+
+func (r *Repository) OnChange(fn func(context.Context, uuid.UUID)) {
+	r.onChange = fn
 }
 
 func (r *Repository) Create(ctx context.Context, created model.Trip, change model.Transition) error {
@@ -44,7 +49,7 @@ func (r *Repository) Create(ctx context.Context, created model.Trip, change mode
 		return err
 	}
 
-	return r.insertHistory(ctx, created.ID, change)
+	return r.recordChange(ctx, created.ID, change)
 }
 
 func (r *Repository) Get(ctx context.Context, id uuid.UUID) (model.Trip, error) {
@@ -82,7 +87,7 @@ func (r *Repository) UpdateStatus(ctx context.Context, updated model.Trip, chang
 		return domain.ErrTripNotFound
 	}
 
-	return r.insertHistory(ctx, updated.ID, change)
+	return r.recordChange(ctx, updated.ID, change)
 }
 
 func (r *Repository) insertTrip(ctx context.Context, created model.Trip, at time.Time) error {
@@ -130,7 +135,7 @@ func (r *Repository) insertTrip(ctx context.Context, created model.Trip, at time
 	return nil
 }
 
-func (r *Repository) insertHistory(ctx context.Context, tripID uuid.UUID, change model.Transition) error {
+func (r *Repository) recordChange(ctx context.Context, tripID uuid.UUID, change model.Transition) error {
 	query, args, err := statement.Insert("trip_status_history").
 		Columns(
 			"trip_id",
@@ -154,6 +159,9 @@ func (r *Repository) insertHistory(ctx context.Context, tripID uuid.UUID, change
 	_, err = transaction.FromContext(ctx, r.pool).Exec(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("insert trip status history: %w", err)
+	}
+	if r.onChange != nil {
+		r.onChange(ctx, tripID)
 	}
 
 	return nil
@@ -252,6 +260,9 @@ func (r *Repository) UpdateLastPositionAt(ctx context.Context, tripID uuid.UUID,
 
 	if _, err := transaction.FromContext(ctx, r.pool).Exec(ctx, query, args...); err != nil {
 		return fmt.Errorf("update trip last position at: %w", err)
+	}
+	if r.onChange != nil {
+		r.onChange(ctx, tripID)
 	}
 
 	return nil

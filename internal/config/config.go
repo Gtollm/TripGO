@@ -20,6 +20,8 @@ type Config struct {
 	GRPC           GRPCConfig
 	Telemetry      TelemetryConfig
 	Push           PushConfig
+	Retry          RetryConfig
+	Cache          CacheConfig
 	PositionWorker PositionWorkerConfig
 	Kafka          KafkaConfig
 }
@@ -56,8 +58,27 @@ type TelemetryConfig struct {
 }
 
 type PushConfig struct {
-	GRPCAddr       string
-	RequestTimeout time.Duration
+	GRPCAddr                string
+	RequestTimeout          time.Duration
+	RateLimitRPS            int
+	RateLimitBurst          int
+	BreakerFailureThreshold int
+	BreakerOpenTimeout      time.Duration
+	BreakerSuccessThreshold int
+}
+
+type RetryConfig struct {
+	MaxAttempts int
+	Initial     time.Duration
+	Max         time.Duration
+	Multiplier  float64
+	Jitter      float64
+}
+
+type CacheConfig struct {
+	TTL        time.Duration
+	MaxEntries int
+	Shards     int
 }
 
 type PositionWorkerConfig struct {
@@ -97,6 +118,16 @@ func Load() (*Config, error) {
 	}
 
 	cfg.Push, err = loadPush()
+	if err != nil {
+		return nil, err
+	}
+
+	cfg.Retry, err = loadRetry()
+	if err != nil {
+		return nil, err
+	}
+
+	cfg.Cache, err = loadCache()
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +377,76 @@ func loadPush() (PushConfig, error) {
 	if cfg.RequestTimeout, err = durationOrDefault("PUSH_REQUEST_TIMEOUT", time.Second); err != nil {
 		return cfg, err
 	}
+	if cfg.RateLimitRPS, err = positiveIntOrDefault("PUSH_RATE_LIMIT_RPS", 20); err != nil {
+		return cfg, err
+	}
+	if cfg.RateLimitBurst, err = positiveIntOrDefault("PUSH_RATE_LIMIT_BURST", 40); err != nil {
+		return cfg, err
+	}
+	if cfg.BreakerFailureThreshold, err = positiveIntOrDefault("PUSH_BREAKER_FAILURE_THRESHOLD", 5); err != nil {
+		return cfg, err
+	}
+	if cfg.BreakerOpenTimeout, err = durationOrDefault("PUSH_BREAKER_OPEN_TIMEOUT", 10*time.Second); err != nil {
+		return cfg, err
+	}
+	if cfg.BreakerSuccessThreshold, err = positiveIntOrDefault("PUSH_BREAKER_SUCCESS_THRESHOLD", 2); err != nil {
+		return cfg, err
+	}
 
+	return cfg, nil
+}
+
+func loadRetry() (RetryConfig, error) {
+	var cfg RetryConfig
+	var err error
+	if cfg.MaxAttempts, err = positiveIntOrDefault("PUSH_RETRY_MAX_ATTEMPTS", 3); err != nil {
+		return cfg, err
+	}
+	if cfg.Initial, err = durationOrDefault("PUSH_BACKOFF_INITIAL", 100*time.Millisecond); err != nil {
+		return cfg, err
+	}
+	if cfg.Max, err = durationOrDefault("PUSH_BACKOFF_MAX", 2*time.Second); err != nil {
+		return cfg, err
+	}
+	if cfg.Max < cfg.Initial {
+		return cfg, fmt.Errorf("PUSH_BACKOFF_MAX must be at least PUSH_BACKOFF_INITIAL")
+	}
+	if cfg.Multiplier, err = floatOrDefault("PUSH_BACKOFF_MULTIPLIER", 2); err != nil || cfg.Multiplier <= 1 {
+		return cfg, fmt.Errorf("PUSH_BACKOFF_MULTIPLIER must be greater than 1")
+	}
+	if cfg.Jitter, err = floatOrDefault("PUSH_BACKOFF_JITTER", 0.2); err != nil || cfg.Jitter <= 0 || cfg.Jitter > 1 {
+		return cfg, fmt.Errorf("PUSH_BACKOFF_JITTER must be in (0, 1]")
+	}
+	return cfg, nil
+}
+
+func floatOrDefault(name string, fallback float64) (float64, error) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("%s must be a finite number", name)
+	}
+	return v, nil
+}
+
+func loadCache() (CacheConfig, error) {
+	var cfg CacheConfig
+	var err error
+	if cfg.TTL, err = durationOrDefault("CACHE_TTL", 30*time.Second); err != nil {
+		return cfg, err
+	}
+	if cfg.MaxEntries, err = positiveIntOrDefault("CACHE_MAX_ENTRIES", 10000); err != nil {
+		return cfg, err
+	}
+	if cfg.Shards, err = positiveIntOrDefault("CACHE_SHARDS", 16); err != nil {
+		return cfg, err
+	}
+	if cfg.Shards > cfg.MaxEntries {
+		return cfg, fmt.Errorf("CACHE_SHARDS must not exceed CACHE_MAX_ENTRIES")
+	}
 	return cfg, nil
 }
 

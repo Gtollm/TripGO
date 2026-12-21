@@ -116,6 +116,27 @@ flowchart LR
 
 Где может потеряться `TripCompletedEvent`: публикация идёт после коммита завершения поездки в PostgreSQL и не откатывает транзакцию. Событие теряется при ошибке или недоступности брокера либо при падении процесса между коммитом в БД и отправкой в Kafka (решается паттерном transactional outbox).
 
+## Устойчивость
+
+Для Push и Kafka используем экспоненциальный backoff со случайным разбросом (jitter). Отмена контекста прерывает ожидание.
+
+- Запрос к Push повторяем в пределах `PUSH_REQUEST_TIMEOUT` только при `UNAVAILABLE`, `DEADLINE_EXCEEDED` и `RESOURCE_EXHAUSTED`. Для последнего `Retry-After` имеет приоритет над backoff. При `INVALID_ARGUMENT` повторов нет.
+- В Kafka повторяем публикацию в пределах `BROKER_OPERATION_TIMEOUT` при временных ошибках брокера, сетевых сбоях, таймаутах и переполнении буфера.
+
+На каждую попытку Push тратим один токен из общего для всех воркеров token bucket. Если токенов нет, сразу возвращаем ошибку.
+
+При достижении порога временных ошибок общий circuit breaker сразу отклоняет вызовы Push. После паузы он пропускает по одному пробному запросу. Успешные пробы закрывают его, временная ошибка снова открывает.
+
+Повторы, решения лимитера и переходы брейкера видны в `tripgo.retry.attempts`, `tripgo.ratelimit.decisions{result}` и `tripgo.circuit_breaker.transitions`.
+
+## Кеш поездок
+
+HTTP и gRPC читают поездку через кеш в памяти. По хешу ID поездки выбираем шард со своим мьютексом и LRU. Одна фоновая горутина удаляет просроченные записи.
+
+При одновременных промахах по одному ID все клиенты ждут результат одного запроса к PostgreSQL (single-flight). При создании поездки (в том числе через Kafka), сохранении координаты и завершении поездки сбрасываем запись после коммита. Запросы с `FOR UPDATE` всегда идут в БД.
+
+Попадания и промахи показывает `tripgo.cache.requests{result}`, размер кеша - `tripgo.cache.size`, причины вытеснения - `tripgo.cache.evictions{reason}`.
+
 ## Переменные окружения
 
 Пример значений - `.env.example`. Обязательные настройки:
@@ -141,7 +162,20 @@ flowchart LR
 | `POSITION_SCAN_BATCH_SIZE` | `100` | размер порции выборки из БД |
 | `GRPC_STREAM_BUFFER_SIZE` | `16` | размер буфера подписчика `WatchTripPositions` |
 | `GRPC_STREAM_SEND_TIMEOUT` | `2s` | таймаут отправки точки в стрим `WatchTripPositions` |
-| `PUSH_REQUEST_TIMEOUT` | `1s` | таймаут gRPC-вызова в Push Service |
+| `PUSH_REQUEST_TIMEOUT` | `1s` | таймаут gRPC-вызова в Push Service с учётом всех попыток |
+| `PUSH_RETRY_MAX_ATTEMPTS` | `3` | максимум попыток на вызов Push или публикацию в Kafka, включая первую |
+| `PUSH_BACKOFF_INITIAL` | `100ms` | базовая пауза перед первым повтором |
+| `PUSH_BACKOFF_MAX` | `2s` | верхняя граница backoff, не меньше `PUSH_BACKOFF_INITIAL` |
+| `PUSH_BACKOFF_MULTIPLIER` | `2.0` | множитель паузы между повторами, больше 1 |
+| `PUSH_BACKOFF_JITTER` | `0.2` | доля случайного отклонения паузы (по умолчанию ±20%), не больше 1 |
+| `PUSH_RATE_LIMIT_RPS` | `20` | число токенов, добавляемых в секунду в лимитер Push |
+| `PUSH_RATE_LIMIT_BURST` | `40` | максимальный запас токенов Push |
+| `PUSH_BREAKER_FAILURE_THRESHOLD` | `5` | число временных ошибок Push для открытия circuit breaker |
+| `PUSH_BREAKER_OPEN_TIMEOUT` | `10s` | пауза до первого пробного вызова Push |
+| `PUSH_BREAKER_SUCCESS_THRESHOLD` | `2` | число успешных проб для закрытия circuit breaker |
+| `CACHE_TTL` | `30s` | срок жизни записи и период фоновой очистки кеша |
+| `CACHE_MAX_ENTRIES` | `10000` | общий лимит записей, распределённый между шардами |
+| `CACHE_SHARDS` | `16` | число шардов, не больше `CACHE_MAX_ENTRIES` |
 | `BROKER_OPERATION_TIMEOUT` | `5s` | таймаут операций в Kafka |
 | `BROKER_FETCH_MAX_WAIT` | `250ms` | максимальное ожидание батча при poll в Kafka |
 | `BROKER_RETRY_DELAY` | `200ms` | пауза между повторами при сбое DLQ/коммита в Kafka |
@@ -163,7 +197,7 @@ flowchart LR
 
 Интеграционные тесты по умолчанию поднимают PostgreSQL и Redpanda через Testcontainers. Вместо этого можно задать `TRIPGO_TEST_DATABASE_URL` и `TRIPGO_TEST_BROKER_BROKERS`. Каждый сценарий создаёт и удаляет отдельную схему, поэтому пользователю БД нужны соответствующие права. Есть проверка отката поездки и истории при ошибке второго INSERT.
 
-Последний unit-прогон: домен - 80,8%, usecase `trip/create` - 93,6%, остальные usecase (`trip/get`, `trip/finish`, `position/create`, `position/list`) - 100%, `worker/positions` - 94,8%, `gateway/push` - 85,7%, `consumer/tripcommands` - 76,8%, `infra/kafka` - 72,6%, `grpc/{trip,position,domainerror}` - 81,6-100%. Актуальное покрытие печатает `make test`.
+Последний прогон: домен - 79,2%, usecase `trip/create` - 93,3%, остальные usecase (`trip/get`, `trip/finish`, `position/create`, `position/list`) - 100%, `worker/positions` - 92,3%, `gateway/push` - 92,3%, `consumer/tripcommands` - 76,8%, `infra/kafka` - 73,0%, `infra/retry` - 88,9%, `infra/cache` - 83,0%, `grpc/{trip,position,domainerror}` - 75,2-100%. Общее покрытие с учётом сгенерированного кода - 47,5%. Актуальное покрытие печатает `make test`.
 
 ## Архитектура
 
@@ -245,6 +279,18 @@ flowchart LR
 
 HTTP-реализация в `internal/gateway/push` удалена и заменена на gRPC-клиент (`PushService/SendPush`) без изменения интерфейса, `usecase` и `worker/positions`. Одно соединение переиспользуется, на каждый вызов выставляется таймаут `PUSH_REQUEST_TIMEOUT`. Коды `UNAVAILABLE`, `DEADLINE_EXCEEDED` и `RESOURCE_EXHAUSTED` различаются в логах и метриках.
 
+При исчерпании лимита выбрали быстрый отказ, чтобы не занимать воркер ожиданием токена. Если координаты не обновятся, сканер снова подберёт поездку.
+
+### Инвалидация кеша
+
+Через `OnChange` и `AfterCommit` сбрасываем запись после коммита внешней транзакции. Поэтому при откате команды Kafka кеш остаётся прежним.
+
+### Kafka consumer и DLQ
+
+При временной ошибке записи в DLQ consumer ждёт успешного `Ping` и повторяет только отправку с исходной причиной отказа. Повторная обработка команды могла бы создать поездку, если после `driver_busy` водитель освободился.
+
+Лимит попыток действует на один вызов продюсера. Оффсет отклонённой команды коммитим только после успешной записи в DLQ. При постоянной ошибке останавливаем воркер партиции без коммита.
+
 ## Наблюдаемость
 
 Трейсы и метрики идут по OTLP в collector. HTTP инструментирован через otelhttp, gRPC-сервер и клиент Push Service - через otelgrpc, PostgreSQL - через otelpgx на уровне пула, Kafka producer и consumer пробрасывают W3C TraceContext в заголовках сообщений. Спаны воркеров связаны со спаном тика сканера через span link. Логи slog пишутся в stdout в JSON и содержат trace_id и span_id внутри спана. Порядок HTTP middleware: Recover -> Tracing -> Logging -> Metrics -> router; gRPC interceptor'ов: Logging -> Metrics -> Recover (плюс otelgrpc stats handler).
@@ -267,7 +313,7 @@ HTTP-реализация в `internal/gateway/push` удалена и заме�
 Сборка:
 
 ```bash
-docker build -f deploy/Dockerfile -t trip-service:lab4 .
+docker build -f deploy/Dockerfile -t trip-service:lab5 .
 ```
 
 Для запуска образа адреса БД, брокера, Push Service и коллектора должны быть доступны из контейнера. Если в `.env` указан `localhost`, для Docker Desktop переопределите хост на `host.docker.internal` при запуске контейнера, сохранив порты окружения.
@@ -278,5 +324,5 @@ docker run --rm -p 8080:8080 -p 9091:9091 \
   --env-file .env.local \
   -e HTTP_ADDR=:8080 \
   -e GRPC_ADDR=:9091 \
-  trip-service:lab4
+  trip-service:lab5
 ```

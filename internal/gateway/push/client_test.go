@@ -1,13 +1,17 @@
-package push_test
+package push
 
 import (
 	"context"
+	"log/slog"
 	"net"
+	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -20,8 +24,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/Gtollm/TripGO/internal/config"
-	"github.com/Gtollm/TripGO/internal/gateway/push"
 	pushv1 "github.com/Gtollm/TripGO/internal/generated/push/v1"
+	"github.com/Gtollm/TripGO/internal/infra/retry"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
@@ -53,6 +57,48 @@ func startPushServer(t *testing.T, fn func(context.Context, *pushv1.SendPushRequ
 	return lis.Addr().String()
 }
 
+func pushConfig(addr string, timeout time.Duration) config.PushConfig {
+	return config.PushConfig{
+		GRPCAddr: addr, RequestTimeout: timeout, RateLimitRPS: 20, RateLimitBurst: 40,
+		BreakerFailureThreshold: 5, BreakerOpenTimeout: 10 * time.Second, BreakerSuccessThreshold: 2,
+	}
+}
+
+func TestRetryKeepsRequestID(t *testing.T) {
+	t.Parallel()
+
+	ids := make(chan string, 3)
+	addr := startPushServer(t, func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		ids <- req.RequestId
+		if len(ids) == 1 {
+			if err := grpc.SetTrailer(ctx, metadata.Pairs("retry-after", "0")); err != nil {
+				return nil, err
+			}
+			return nil, status.Error(codes.ResourceExhausted, "busy")
+		}
+		return nil, status.Error(codes.InvalidArgument, "invalid")
+	})
+
+	metrics := NewMockmetrics(gomock.NewController(t))
+	metrics.EXPECT().RateLimit(gomock.Any(), "allowed").Times(2)
+	metrics.EXPECT().ClientCall(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(2)
+
+	cfg := config.RetryConfig{MaxAttempts: 3, Initial: time.Minute, Max: time.Minute, Multiplier: 2}
+	policy, err := retry.New(cfg, noop.NewMeterProvider().Meter("test"), slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	client, err := New(pushConfig(addr, time.Second), policy, metrics, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+
+	var failure *StatusError
+	require.ErrorAs(t, client.RequestPosition(t.Context(), uuid.New(), uuid.New()), &failure)
+	require.Equal(t, codes.InvalidArgument, failure.Code)
+	require.Len(t, ids, 2)
+	first := <-ids
+	require.NotEmpty(t, first)
+	require.Equal(t, first, <-ids)
+}
+
 func TestRequestPositionSuccess(t *testing.T) {
 	t.Parallel()
 
@@ -76,12 +122,13 @@ func TestRequestPositionSuccess(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 	metrics := NewMockmetrics(ctrl)
+	metrics.EXPECT().RateLimit(gomock.Any(), "allowed")
 	metrics.EXPECT().ClientCall(gomock.Any(), pushv1.PushService_SendPush_FullMethodName, codes.OK.String(), gomock.Any())
 
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(tracetest.NewInMemoryExporter()))
 	t.Cleanup(func() { require.NoError(t, tp.Shutdown(context.Background())) })
 
-	client, err := push.New(config.PushConfig{GRPCAddr: addr, RequestTimeout: time.Second}, metrics, tp, propagation.TraceContext{})
+	client, err := New(pushConfig(addr, time.Second), retry.Policy{}, metrics, tp, propagation.TraceContext{})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 
@@ -106,8 +153,8 @@ func TestRequestPositionErrors(t *testing.T) {
 		code   codes.Code
 		target error
 	}{
-		{"unavailable", codes.Unavailable, push.ErrUnavailable},
-		{"resource exhausted", codes.ResourceExhausted, push.ErrResourceExhausted},
+		{"unavailable", codes.Unavailable, ErrUnavailable},
+		{"resource exhausted", codes.ResourceExhausted, ErrResourceExhausted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -118,9 +165,10 @@ func TestRequestPositionErrors(t *testing.T) {
 
 			ctrl := gomock.NewController(t)
 			metrics := NewMockmetrics(ctrl)
+			metrics.EXPECT().RateLimit(gomock.Any(), "allowed")
 			metrics.EXPECT().ClientCall(gomock.Any(), pushv1.PushService_SendPush_FullMethodName, tc.code.String(), gomock.Any())
 
-			client, err := push.New(config.PushConfig{GRPCAddr: addr, RequestTimeout: time.Second}, metrics, nil, nil)
+			client, err := New(pushConfig(addr, time.Second), retry.Policy{}, metrics, nil, nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, client.Close()) })
 
@@ -138,12 +186,39 @@ func TestRequestPositionErrors(t *testing.T) {
 
 		ctrl := gomock.NewController(t)
 		metrics := NewMockmetrics(ctrl)
+		metrics.EXPECT().RateLimit(gomock.Any(), "allowed")
 		metrics.EXPECT().ClientCall(gomock.Any(), pushv1.PushService_SendPush_FullMethodName, codes.DeadlineExceeded.String(), gomock.Any())
 
-		client, err := push.New(config.PushConfig{GRPCAddr: addr, RequestTimeout: 30 * time.Millisecond}, metrics, nil, nil)
+		client, err := New(pushConfig(addr, 30*time.Millisecond), retry.Policy{}, metrics, nil, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, client.Close()) })
 
-		require.ErrorIs(t, client.RequestPosition(t.Context(), uuid.New(), uuid.New()), push.ErrDeadlineExceeded)
+		require.ErrorIs(t, client.RequestPosition(t.Context(), uuid.New(), uuid.New()), ErrDeadlineExceeded)
+	})
+}
+
+func TestRetryAfter(t *testing.T) {
+	t.Parallel()
+
+	t.Run("seconds", func(t *testing.T) {
+		t.Parallel()
+
+		trailer := metadata.Pairs("retry-after", "2")
+		require.Equal(t, new(2*time.Second), retryAfter(nil, trailer))
+	})
+
+	t.Run("http date", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			date := time.Now().UTC().Add(2 * time.Second).Format(http.TimeFormat)
+			require.Equal(t, new(2*time.Second), retryAfter(metadata.Pairs("retry-after", date)))
+		})
+	})
+
+	t.Run("invalid value", func(t *testing.T) {
+		t.Parallel()
+
+		require.Nil(t, retryAfter(metadata.Pairs("retry-after", "invalid")))
 	})
 }

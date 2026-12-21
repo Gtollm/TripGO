@@ -28,6 +28,7 @@ import (
 	"github.com/Gtollm/TripGO/internal/consumer/tripcommands"
 	"github.com/Gtollm/TripGO/internal/infra/gate"
 	"github.com/Gtollm/TripGO/internal/infra/kafka"
+	"github.com/Gtollm/TripGO/internal/infra/retry"
 	"github.com/Gtollm/TripGO/internal/infra/telemetry"
 	"github.com/Gtollm/TripGO/internal/model"
 	"github.com/Gtollm/TripGO/internal/repository/command"
@@ -113,7 +114,7 @@ func TestKafkaEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, kafkaMetrics.Close(context.Background())) })
 
-	producer, err := kafka.NewProducer(kafkaCfg, kafkaMetrics, tp, propagator, time.Now)
+	producer, err := kafka.NewProducer(kafkaCfg, retry.Policy{}, kafkaMetrics, tp, propagator, time.Now)
 	require.NoError(t, err)
 	t.Cleanup(producer.Close)
 

@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/Gtollm/TripGO/internal/model"
 )
@@ -20,6 +22,7 @@ import (
 const testCommandsTopic = "trip.commands.v1"
 
 type fakeConsumerClient struct {
+	ping     func() error
 	fetches  chan kgo.Fetches
 	commitCh chan int64
 	pauseCh  chan int32
@@ -44,8 +47,9 @@ func (f *fakeConsumerClient) PollFetches(ctx context.Context) kgo.Fetches {
 	}
 }
 
-func (f *fakeConsumerClient) AllowRebalance() {}
-func (f *fakeConsumerClient) Close()          {}
+func (f *fakeConsumerClient) Ping(context.Context) error { return f.ping() }
+func (f *fakeConsumerClient) AllowRebalance()            {}
+func (f *fakeConsumerClient) Close()                     {}
 
 func (f *fakeConsumerClient) CommitRecords(_ context.Context, rs ...*kgo.Record) error {
 	for _, rec := range rs {
@@ -73,15 +77,15 @@ func (f *fakeConsumerClient) ResumeFetchPartitions(tp map[string][]int32) {
 
 type funcHandler struct {
 	handle func(model.BrokerMessage) (string, error)
-	dlq    func() error
+	dlq    func(string, error) error
 }
 
 func (h funcHandler) Handle(_ context.Context, msg model.BrokerMessage) (string, error) {
 	return h.handle(msg)
 }
 
-func (h funcHandler) SendToDLQ(context.Context, model.BrokerMessage, string, error) error {
-	return h.dlq()
+func (h funcHandler) SendToDLQ(_ context.Context, _ model.BrokerMessage, reason string, cause error) error {
+	return h.dlq(reason, cause)
 }
 
 func fetchBatch(partition int32, records ...*kgo.Record) kgo.Fetches {
@@ -101,7 +105,7 @@ func startTestConsumer(t *testing.T, client *fakeConsumerClient, partitions []in
 
 	c := &Consumer{
 		client: client, handler: handler, topic: testCommandsTopic, group: "trip-service",
-		opTimeout: time.Second, retryDelay: 5 * time.Millisecond,
+		opTimeout: time.Second, retryDelay: 0,
 		tracer: tp.Tracer(tracerName), propagator: propagation.TraceContext{},
 		logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), stopping: make(chan struct{}),
 		workers: make(map[int32]*partitionWorker),
@@ -115,26 +119,66 @@ func startTestConsumer(t *testing.T, client *fakeConsumerClient, partitions []in
 	})
 }
 
-func TestConsumerDoesNotSkipOffsetOnHandleFailure(t *testing.T) {
+func TestConsumerDoesNotCommitOnDLQFailure(t *testing.T) {
 	t.Parallel()
 
 	client := newFakeConsumerClient()
+	dlqCalled := false
+	consumer := Consumer{
+		client: client,
+		tracer: noop.NewTracerProvider().Tracer(tracerName),
+		handler: funcHandler{
+			handle: func(model.BrokerMessage) (string, error) { return "driver_busy", errors.New("driver busy") },
+			dlq: func(string, error) error {
+				require.False(t, dlqCalled)
+				dlqCalled = true
+				return kerr.MessageTooLarge
+			},
+		},
+	}
+
+	require.False(t, consumer.processRecord(t.Context(), &kgo.Record{Topic: testCommandsTopic}))
+	require.True(t, dlqCalled)
+	require.Empty(t, client.commitCh)
+}
+
+func TestConsumerDoesNotSkipOffsetOnHandleFailure(t *testing.T) {
+	t.Parallel()
+
+	const wantReason = "driver_busy"
+	client := newFakeConsumerClient()
+	busy := errors.New("driver busy")
 	var attempts atomic.Int32
 	retried, allowRecover := make(chan struct{}), make(chan struct{})
 	secondHandled := make(chan struct{}, 1)
 
+	pings := 0
+	client.ping = func() error {
+		pings++
+		if pings == 1 {
+			return kerr.RequestTimedOut
+		}
+		return nil
+	}
+
 	startTestConsumer(t, client, []int32{0}, funcHandler{
 		handle: func(msg model.BrokerMessage) (string, error) {
 			if msg.Offset == 0 {
-				return "driver_busy", errors.New("driver busy")
+				if attempts.Load() != 0 {
+					t.Error("command handled twice")
+				}
+				return wantReason, busy
 			}
 			secondHandled <- struct{}{}
 			return "", nil
 		},
-		dlq: func() error {
+		dlq: func(reason string, cause error) error {
+			if reason != wantReason || !errors.Is(cause, busy) {
+				t.Errorf("unexpected DLQ reason %q, cause %v", reason, cause)
+			}
 			switch attempts.Add(1) {
 			case 1:
-				return errors.New("dlq unavailable")
+				return kerr.RequestTimedOut
 			case 2:
 				close(retried)
 				<-allowRecover
@@ -150,6 +194,7 @@ func TestConsumerDoesNotSkipOffsetOnHandleFailure(t *testing.T) {
 	)
 
 	<-retried
+	require.Equal(t, 2, pings)
 	require.Empty(t, secondHandled)
 	require.Empty(t, client.commitCh)
 
@@ -157,6 +202,8 @@ func TestConsumerDoesNotSkipOffsetOnHandleFailure(t *testing.T) {
 	require.EqualValues(t, 0, <-client.commitCh)
 	<-secondHandled
 	require.EqualValues(t, 1, <-client.commitCh)
+	require.EqualValues(t, 0, <-client.resumeCh)
+	require.EqualValues(t, 2, attempts.Load())
 }
 
 func TestConsumerSlowPartitionDoesNotBlockOtherPartitions(t *testing.T) {

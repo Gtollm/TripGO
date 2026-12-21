@@ -26,6 +26,7 @@ type MessageHandler interface {
 
 type consumerClient interface {
 	PollFetches(ctx context.Context) kgo.Fetches
+	Ping(ctx context.Context) error
 	AllowRebalance()
 	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
 	PauseFetchPartitions(topicPartitions map[string][]int32) map[string][]int32
@@ -318,8 +319,15 @@ func (c *Consumer) processRecord(ctx context.Context, rec *kgo.Record) bool {
 		Key: rec.Key, Value: rec.Value, Headers: headers,
 	}
 
-	return c.handleRecord(ctx, rec, msg) &&
-		c.retryUntilDone(ctx, func() error { return c.commitRecord(ctx, rec) })
+	if !c.handleRecord(ctx, rec, msg) {
+		return false
+	}
+	for c.commitRecord(ctx, rec) != nil {
+		if !c.waitRetry(ctx) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Consumer) handleRecord(ctx context.Context, rec *kgo.Record, msg model.BrokerMessage) bool {
@@ -342,9 +350,15 @@ func (c *Consumer) handleRecord(ctx context.Context, rec *kgo.Record, msg model.
 
 	span.RecordError(err)
 	span.SetStatus(codes.Error, "handle message failed")
-	return c.retryUntilDone(msgCtx, func() error {
-		return c.handler.SendToDLQ(msgCtx, msg, reason, err)
-	})
+	for {
+		publishErr := c.handler.SendToDLQ(msgCtx, msg, reason, err)
+		if publishErr == nil {
+			return true
+		}
+		if !isRetryable(publishErr) || !c.waitForBroker(msgCtx) {
+			return false
+		}
+	}
 }
 
 func (c *Consumer) commitRecord(ctx context.Context, rec *kgo.Record) error {
@@ -360,21 +374,24 @@ func (c *Consumer) commitRecord(ctx context.Context, rec *kgo.Record) error {
 	return err
 }
 
-func (c *Consumer) retryUntilDone(ctx context.Context, fn func() error) bool {
-	for {
-		if fn() == nil {
+func (c *Consumer) waitForBroker(ctx context.Context) bool {
+	for c.waitRetry(ctx) {
+		pingCtx, cancel := context.WithTimeout(ctx, c.opTimeout)
+		err := c.client.Ping(pingCtx)
+		cancel()
+		if err == nil {
 			return true
 		}
-
-		timer := time.NewTimer(c.retryDelay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return false
-		case <-c.stopping:
-			timer.Stop()
-			return false
-		case <-timer.C:
-		}
 	}
+	return false
+}
+
+func (c *Consumer) waitRetry(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+	case <-c.stopping:
+	case <-time.After(c.retryDelay):
+		return true
+	}
+	return false
 }

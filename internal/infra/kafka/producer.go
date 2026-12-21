@@ -3,11 +3,15 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -15,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Gtollm/TripGO/internal/config"
+	"github.com/Gtollm/TripGO/internal/infra/retry"
 	"github.com/Gtollm/TripGO/internal/model"
 )
 
@@ -49,6 +54,7 @@ type Producer struct {
 	eventsTopic string
 	dlqTopic    string
 	opTimeout   time.Duration
+	retry       retry.Policy
 	metrics     publishMetrics
 	tracer      trace.Tracer
 	propagator  propagation.TextMapPropagator
@@ -57,6 +63,7 @@ type Producer struct {
 
 func NewProducer(
 	cfg config.KafkaConfig,
+	policy retry.Policy,
 	metrics publishMetrics,
 	tracerProvider trace.TracerProvider,
 	propagator propagation.TextMapPropagator,
@@ -65,6 +72,7 @@ func NewProducer(
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.AllowAutoTopicCreation(),
+		kgo.RecordRetries(0),
 		kgo.RecordDeliveryTimeout(max(cfg.OperationTimeout, time.Second)),
 	)
 	if err != nil {
@@ -87,6 +95,7 @@ func NewProducer(
 			}
 		},
 		cfg,
+		policy,
 		metrics,
 		tracerProvider,
 		propagator,
@@ -98,6 +107,7 @@ func NewProducerWithFunc(
 	client *kgo.Client,
 	produceFn func(context.Context, *kgo.Record) error,
 	cfg config.KafkaConfig,
+	policy retry.Policy,
 	metrics publishMetrics,
 	tracerProvider trace.TracerProvider,
 	propagator propagation.TextMapPropagator,
@@ -113,6 +123,7 @@ func NewProducerWithFunc(
 		eventsTopic: cfg.EventsTopic,
 		dlqTopic:    cfg.CommandsDLQTopic,
 		opTimeout:   cfg.OperationTimeout,
+		retry:       policy,
 		metrics:     metrics,
 		tracer:      tracerProvider.Tracer(tracerName),
 		propagator:  propagator,
@@ -204,7 +215,11 @@ func (p *Producer) send(ctx context.Context, rec *kgo.Record, eventType string) 
 	}
 
 	started := time.Now()
-	err := p.produce(pubCtx, rec)
+	err := p.retry.Do(pubCtx, "kafka", func() (retry.Decision, error) {
+		attempt := *rec
+		err := p.produce(pubCtx, &attempt)
+		return retry.Decision{Retry: isRetryable(err)}, err
+	})
 	duration := time.Since(started).Seconds()
 
 	if err != nil {
@@ -221,6 +236,18 @@ func (p *Producer) send(ctx context.Context, rec *kgo.Record, eventType string) 
 	}
 
 	return nil
+}
+
+func isRetryable(err error) bool {
+	var netErr net.Error
+	return kerr.IsRetriable(err) ||
+		kgo.IsRetryableBrokerErr(err) ||
+		errors.Is(err, kgo.ErrRecordTimeout) ||
+		errors.Is(err, kgo.ErrRecordRetries) ||
+		errors.Is(err, kgo.ErrMaxBuffered) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		(errors.As(err, &netErr) && netErr.Timeout())
 }
 
 func (p *Producer) Close() {
